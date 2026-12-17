@@ -85,3 +85,4 @@ FIL *fil_alloc(void);
 void dav_register(httpd_handle_t server);
 int router_action(bool wifi_toggle);                         /* HTTP status, or -1 */
 void tft_start(void);
+void pad_start(void);                                        /* PS1 pad: Select+Start+L1+R1 = Boot Menu */

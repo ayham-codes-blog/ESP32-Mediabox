@@ -240,6 +240,31 @@ static void device_op(const char *body, httpd_req_t *req)
     httpd_resp_sendstr(req, "OK");
 }
 
+/* POST /api/claim  name=...  : a device saves ITSELF (its own MAC only), no PIN needed */
+static esp_err_t claim_handler(httpd_req_t *req)
+{
+    char *body = read_body(req);
+    char name[32] = "";
+    uint8_t mac[6];
+    bool got = body && form_get(body, "name", name, sizeof(name));
+    free(body);
+    char *p = name;
+    while (*p == ' ') p++;
+    size_t n = strlen(p);
+    while (n && p[n - 1] == ' ') p[--n] = 0;
+    if (!got || !n) return web_error(req, "400 Bad Request", "Enter a name (up to 30 letters)");
+    if (!net_mac_for_ip(web_peer_ip(req), mac)) {
+        return web_error(req, "400 Bad Request", "Cannot identify this device. Is it on the hotspot?");
+    }
+    if (named_find(mac)) return web_error(req, "409 Conflict", "Already saved. Use Rename (needs PIN)");
+    if (named_count >= MAX_NAMED) return web_error(req, "409 Conflict", "20 saved devices: forget one first");
+    memcpy(named[named_count].mac, mac, 6);
+    strlcpy(named[named_count].name, p, sizeof(named[named_count].name));
+    named_count++;
+    named_save();
+    return httpd_resp_sendstr(req, "Saved");
+}
+
 static const struct { const char *key; char *dst; size_t len; bool secret; } fields[] = {
 #define F(k, m, s) { k, cfg.m, sizeof(cfg.m), s }
     F("apSsid", ap_ssid, false), F("apPass", ap_pass, true), F("pin", pin, true),
@@ -365,7 +390,13 @@ static esp_err_t share_post(httpd_req_t *req)
         strlcpy(clip, text, 4096);
     } else if (text && form_get(body, "msg", text, 200) && text[0]) {
         uint8_t mac[6];
+        char nick[24] = "";
         const char *name = net_mac_for_ip(web_peer_ip(req), mac) ? named_find(mac) : NULL;
+        /* a saved device keeps its saved name; others may type a nickname */
+        if (!name && form_get(body, "name", nick, sizeof(nick)) && nick[0]) {
+            for (char *c = nick; *c; c++) if (*c == ':' || *c < 32) *c = ' ';
+            name = nick;
+        }
         snprintf(chat[chat_total % CHAT_N], sizeof(chat[0]), "%s: %s", name ? name : "Guest", text);
         chat_total++;
     }
@@ -461,6 +492,7 @@ void web_start(void)
         { .uri = "/api/status", .method = HTTP_GET, .handler = status_handler },
         { .uri = "/api/unlock", .method = HTTP_POST, .handler = unlock_handler },
         { .uri = "/api/devices", .method = HTTP_GET, .handler = devices_handler },
+        { .uri = "/api/claim", .method = HTTP_POST, .handler = claim_handler },
         { .uri = "/api/settings", .method = HTTP_GET, .handler = settings_get },
         { .uri = "/api/admin", .method = HTTP_POST, .handler = admin_handler },
         { .uri = "/api/scan", .method = HTTP_GET, .handler = scan_handler },

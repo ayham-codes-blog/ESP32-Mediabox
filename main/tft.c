@@ -1,4 +1,13 @@
-/* ILI9341 dashboard on SPI3 (CS tied to GND), using the init sequence proven on this board */
+/* ILI9341 status screen on SPI3 (CS tied to GND).
+ *
+ * - Every text row is drawn as one full-width 320x23 band in a single window write,
+ *   so the whole screen is covered without ever clearing it (no black flash, no gaps).
+ * - The backlight stays off until the first complete frame is in the panel's memory.
+ * - The panel is re-initialised (no reset pulse, nothing visible) every 10 s and every
+ *   second for 3 s after the number of connected clients changes, so a power dip while
+ *   a phone joins the hotspot can no longer leave the screen solid white.
+ */
+#include <assert.h>
 #include "app.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
@@ -10,6 +19,12 @@
 #define PIN_RST  3
 #define PIN_BL   39
 #define COLS     26
+#define W        320
+#define H        240
+#define BAND_H   23
+#define ROWS     10                     /* 10 * 23 = 230 px of text rows, last 10 px stay black */
+#define TAIL_H   (H - ROWS * BAND_H)
+#define CHUNK    4000                   /* bytes per SPI transaction (bus limit is 4096) */
 
 #define WHITE  0xFFFF
 #define GREEN  0x07E0
@@ -18,6 +33,9 @@
 #define RED    0xF800
 
 static spi_device_handle_t spi;
+static uint16_t *band_buf;              /* W * BAND_H pixels in internal DMA RAM */
+static char want[ROWS][COLS + 1], have[ROWS][COLS + 1];
+static uint16_t want_col[ROWS], have_col[ROWS];
 
 static const uint8_t font5x7[][5] = {
     {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},
@@ -53,6 +71,7 @@ static const uint8_t font5x7[][5] = {
     {68,100,84,76,68},{0,8,54,65,0},{0,0,127,0,0},
     {0,65,54,8,0}
 };
+
 static void send(int dc, const void *data, size_t len)
 {
     gpio_set_level(PIN_DC, dc);
@@ -61,6 +80,23 @@ static void send(int dc, const void *data, size_t len)
 }
 
 static void cmd(uint8_t c) { send(0, &c, 1); }
+
+static void cmd_data(uint8_t c, const uint8_t *d, size_t n)
+{
+    cmd(c);
+    if (n) send(1, d, n);
+}
+
+static void send_big(const void *data, size_t len)
+{
+    const uint8_t *p = data;
+    while (len) {
+        size_t n = len < CHUNK ? len : CHUNK;
+        send(1, p, n);
+        p += n;
+        len -= n;
+    }
+}
 
 static void window(int x0, int y0, int x1, int y1)
 {
@@ -71,29 +107,52 @@ static void window(int x0, int y0, int x1, int y1)
     cmd(0x2C);
 }
 
-static void draw_char(int x, int y, char c, uint16_t fg)
+/* Renders one text row (scale-2 5x7 font) into the band buffer */
+static void render_band(const char *s, uint16_t fg)
 {
-    static uint16_t px[12 * 14];                  /* scale 2 glyph */
-    if (c < 32 || c > 125) c = '?';
-    const uint8_t *g = font5x7[c - 32];
     uint16_t on = (fg >> 8) | (fg << 8);
-    for (int row = 0; row < 14; row++) {
-        for (int col = 0; col < 12; col++) {
-            px[row * 12 + col] = (col < 10 && (g[col / 2] & (1 << (row / 2)))) ? on : 0;
+    memset(band_buf, 0, W * BAND_H * sizeof(uint16_t));
+    for (int i = 0; i < COLS && s[i]; i++) {
+        char c = s[i];
+        if (c == ' ') continue;
+        if (c < 32 || c > 125) c = '?';
+        const uint8_t *g = font5x7[c - 32];
+        for (int col = 0; col < 10; col++) {
+            for (int row = 0; row < 14; row++) {
+                if (g[col / 2] & (1 << (row / 2))) band_buf[(6 + row) * W + 4 + i * 12 + col] = on;
+            }
         }
     }
-    window(x, y, x + 11, y + 13);
-    send(1, px, sizeof(px));
 }
 
-/* Padded to full width, so a redraw overwrites the old text without flicker */
-static void line(int row, uint16_t colour, const char *text)
+static void draw_row(int r)
 {
-    size_t n = strlen(text);
-    for (int i = 0; i < COLS; i++) draw_char(4 + i * 12, 6 + row * 23, i < (int)n ? text[i] : ' ', colour);
+    render_band(want[r], want_col[r]);
+    window(0, r * BAND_H, W - 1, r * BAND_H + BAND_H - 1);
+    send_big(band_buf, W * BAND_H * sizeof(uint16_t));
+    strlcpy(have[r], want[r], sizeof(have[r]));
+    have_col[r] = want_col[r];
 }
 
-static void volume_line(int row, const char *label, const volume_t *v)
+static void flush(bool force)
+{
+    for (int r = 0; r < ROWS; r++) {
+        if (force || strcmp(want[r], have[r]) != 0 || want_col[r] != have_col[r]) draw_row(r);
+    }
+    if (force) {
+        memset(band_buf, 0, W * TAIL_H * sizeof(uint16_t));
+        window(0, ROWS * BAND_H, W - 1, H - 1);
+        send_big(band_buf, W * TAIL_H * sizeof(uint16_t));
+    }
+}
+
+static void set_row(int r, uint16_t colour, const char *text)
+{
+    strlcpy(want[r], text, sizeof(want[r]));
+    want_col[r] = colour;
+}
+
+static void set_volume(int r, const char *label, const volume_t *v)
 {
     char s[40];
     if (v->mounted) {
@@ -101,20 +160,60 @@ static void volume_line(int row, const char *label, const volume_t *v)
     } else {
         snprintf(s, sizeof(s), "%s not inserted", label);
     }
-    line(row, v->mounted ? GREEN : YELLOW, s);
+    set_row(r, v->mounted ? GREEN : YELLOW, s);
 }
 
-static void clear(void)
+static void backlight(uint32_t duty)
 {
-    static uint16_t black[320];
-    window(0, 0, 319, 239);
-    for (int y = 0; y < 240; y++) send(1, black, sizeof(black));
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
+/* Full panel configuration (standard ILI9341 power, timing and gamma setup).
+ * Safe to repeat while the screen is on: it is how the panel recovers after a power dip. */
+static void panel_setup(void)
+{
+    static const uint8_t ef[] = { 0x03, 0x80, 0x02 }, cf[] = { 0x00, 0xC1, 0x30 };
+    static const uint8_t ed[] = { 0x64, 0x03, 0x12, 0x81 }, e8[] = { 0x85, 0x00, 0x78 };
+    static const uint8_t cb[] = { 0x39, 0x2C, 0x00, 0x34, 0x02 }, f7[] = { 0x20 }, ea[] = { 0x00, 0x00 };
+    static const uint8_t c0[] = { 0x23 }, c1[] = { 0x10 }, c5[] = { 0x3E, 0x28 }, c7[] = { 0x86 };
+    static const uint8_t madctl[] = { 0x28 }, vscr[] = { 0x00 }, pixfmt[] = { 0x55 };
+    static const uint8_t b1[] = { 0x00, 0x18 }, b6[] = { 0x08, 0x82, 0x27 }, f2[] = { 0x00 }, g26[] = { 0x01 };
+    static const uint8_t e0[] = { 0x0F, 0x31, 0x2B, 0x0C, 0x0E, 0x08, 0x4E, 0xF1, 0x37, 0x07, 0x10, 0x03, 0x0E, 0x09, 0x00 };
+    static const uint8_t e1[] = { 0x00, 0x0E, 0x14, 0x03, 0x11, 0x07, 0x31, 0xC1, 0x48, 0x08, 0x0F, 0x0C, 0x31, 0x36, 0x0F };
+    cmd_data(0xEF, ef, 3);
+    cmd_data(0xCF, cf, 3);
+    cmd_data(0xED, ed, 4);
+    cmd_data(0xE8, e8, 3);
+    cmd_data(0xCB, cb, 5);
+    cmd_data(0xF7, f7, 1);
+    cmd_data(0xEA, ea, 2);
+    cmd_data(0xC0, c0, 1);
+    cmd_data(0xC1, c1, 1);
+    cmd_data(0xC5, c5, 2);
+    cmd_data(0xC7, c7, 1);
+    cmd_data(0x36, madctl, 1);
+    cmd_data(0x37, vscr, 1);
+    cmd_data(0x3A, pixfmt, 1);
+    cmd_data(0xB1, b1, 2);
+    cmd_data(0xB6, b6, 3);
+    cmd_data(0xF2, f2, 1);
+    cmd_data(0x26, g26, 1);
+    cmd_data(0xE0, e0, 15);
+    cmd_data(0xE1, e1, 15);
+    cmd(0x11);
+    vTaskDelay(pdMS_TO_TICKS(120));
+    flush(true);                        /* picture is in memory before the display is switched on */
+    cmd(0x29);
 }
 
 static void init(void)
 {
+    gpio_reset_pin(PIN_DC);
+    gpio_reset_pin(PIN_RST);
     gpio_set_direction(PIN_DC, GPIO_MODE_OUTPUT);
     gpio_set_direction(PIN_RST, GPIO_MODE_OUTPUT);
+    gpio_set_level(PIN_RST, 1);
 
     ledc_timer_config_t timer = {
         .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_8_BIT,
@@ -123,7 +222,7 @@ static void init(void)
     ledc_timer_config(&timer);
     ledc_channel_config_t ch = {
         .gpio_num = PIN_BL, .speed_mode = LEDC_LOW_SPEED_MODE,
-        .channel = LEDC_CHANNEL_0, .timer_sel = LEDC_TIMER_0, .duty = 160
+        .channel = LEDC_CHANNEL_0, .timer_sel = LEDC_TIMER_0, .duty = 0      /* dark until the first frame */
     };
     ledc_channel_config(&ch);
 
@@ -137,41 +236,62 @@ static void init(void)
     };
     ESP_ERROR_CHECK(spi_bus_add_device(SPI3_HOST, &dev, &spi));
 
+    band_buf = heap_caps_malloc(W * BAND_H * sizeof(uint16_t), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    assert(band_buf);
+
     gpio_set_level(PIN_RST, 0); vTaskDelay(pdMS_TO_TICKS(20));
-    gpio_set_level(PIN_RST, 1); vTaskDelay(pdMS_TO_TICKS(120));
-    cmd(0x11); vTaskDelay(pdMS_TO_TICKS(120));
-    uint8_t madctl = 0x28, pixfmt = 0x55;
-    cmd(0x36); send(1, &madctl, 1);
-    cmd(0x3A); send(1, &pixfmt, 1);
-    cmd(0x29);
-    clear();
+    gpio_set_level(PIN_RST, 1); vTaskDelay(pdMS_TO_TICKS(150));
+}
+
+static void build_frame(int clients, int unknown)
+{
+    char s[64], ip[16];
+    set_row(0, CYAN, "ESP32 MediaBox");
+    set_row(1, WHITE, cfg.ap_ssid);
+    set_row(2, WHITE, "http://" AP_IP);
+    if (net_sta_ip(ip, sizeof(ip))) snprintf(s, sizeof(s), "STA: %s", ip);
+    else snprintf(s, sizeof(s), "STA: Offline");
+    set_row(3, WHITE, s);
+    set_row(4, WHITE, "");
+    snprintf(s, sizeof(s), "Devices: %d   New: %d", clients, unknown);
+    set_row(5, unknown ? RED : GREEN, s);
+    set_volume(6, "USB", &vol_usb);
+    set_volume(7, "SD ", &vol_sd);
+    set_row(8, WHITE, "");
+    set_row(9, YELLOW, nvs_ok ? "" : "NVS error: not saving");
 }
 
 static void tft_task(void *arg)
 {
+    int clients, unknown, last_clients = -1, tick = 0, fast_heals = 0;
+
     init();
-    int tick = 0;
+    net_counts(&clients, &unknown);
+    build_frame(clients, unknown);
+    panel_setup();
+    vTaskDelay(pdMS_TO_TICKS(50));
+    backlight(160);
+
     while (1) {
-        char s[64], ip[16];
-        int clients, unknown;
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        tick++;
         net_counts(&clients, &unknown);
-        line(0, CYAN, "ESP32 MediaBox");
-        line(1, WHITE, cfg.ap_ssid);
-        line(2, WHITE, "http://" AP_IP);
-        if (net_sta_ip(ip, sizeof(ip))) snprintf(s, sizeof(s), "STA: %s", ip);
-        else snprintf(s, sizeof(s), "STA: Offline");
-        line(3, WHITE, s);
-        snprintf(s, sizeof(s), "Devices: %d   New: %d", clients, unknown);
-        line(5, unknown ? RED : GREEN, s);
-        volume_line(6, "USB", &vol_usb);
-        volume_line(7, "SD ", &vol_sd);
-        line(9, YELLOW, nvs_ok ? "" : "NVS error: not saving");
-        if (++tick % 15 == 0) storage_refresh();
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        build_frame(clients, unknown);
+        if (clients != last_clients) {
+            last_clients = clients;
+            fast_heals = 3;             /* a phone joined or left: re-initialise for the next 3 s */
+        }
+        if (fast_heals > 0 || tick % 10 == 0) {
+            if (fast_heals > 0) fast_heals--;
+            panel_setup();              /* redraws everything, recovers a panel that lost its settings */
+        } else {
+            flush(false);
+        }
+        if (tick % 30 == 0) storage_refresh();
     }
 }
 
 void tft_start(void)
 {
-    xTaskCreate(tft_task, "tft", 4096, NULL, 2, NULL);
+    xTaskCreate(tft_task, "tft", 5120, NULL, 2, NULL);
 }

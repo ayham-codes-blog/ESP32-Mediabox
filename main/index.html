@@ -109,6 +109,8 @@ th { color: #8b95a1; font-weight: normal; }
     </div>
   </div>
 
+  <div class="card" id="playerCard" style="display:none"><div id="playerBox"></div></div>
+
   <div class="card" id="fileList">Loading...</div>
 </div>
 
@@ -147,7 +149,7 @@ th { color: #8b95a1; font-weight: normal; }
     <label>Your name</label>
     <input type="text" id="chatName" maxlength="20" placeholder="Name">
     <label>Message</label>
-    <input type="text" id="chatMsg" maxlength="200" placeholder="Type a message" onkeydown="if(event.keyCode===13){chatSend();return false;}">
+    <input type="text" id="chatMsg" maxlength="150" placeholder="Type a message" onkeydown="if(event.keyCode===13){chatSend();return false;}">
     <button class="b pri" onclick="chatSend()">Send</button>
   </div>
 </div>
@@ -192,40 +194,41 @@ th { color: #8b95a1; font-weight: normal; }
     <label>Password (blank if open)</label>
     <input type="password" id="hidPass" maxlength="64">
     <button class="b adm" onclick="connectHidden()">Connect</button>
+    <button class="b dng adm" onclick="forgetUpstream()">Forget upstream Wi-Fi</button>
   </div>
 
   <div class="card">
     <h3>Router control</h3>
     <div class="muted" id="setNote">Unlock to load saved values. Leave password blank to keep it.</div>
     <label>Router IP</label>
-    <input type="text" id="r_ip" maxlength="39">
-    <div class="half"><label>Username</label><input type="text" id="r_user" maxlength="32"></div>
-    <div class="half last"><label>Password</label><input type="password" id="r_pass" maxlength="64"></div>
+    <input type="text" id="rIp" maxlength="39">
+    <div class="half"><label>Username</label><input type="text" id="rUser" maxlength="32"></div>
+    <div class="half last"><label>Password</label><input type="password" id="rPass" maxlength="64"></div>
     <div class="clr"></div>
     <label>Login path</label>
-    <input type="text" id="r_login_path" maxlength="95">
+    <input type="text" id="loginPath" maxlength="95">
     <label>Login body</label>
-    <input type="text" id="r_login_body" maxlength="159">
+    <input type="text" id="loginBody" maxlength="159">
     <label>Reboot path</label>
-    <input type="text" id="r_reboot_path" maxlength="95">
+    <input type="text" id="rebootPath" maxlength="95">
     <label>Reboot body</label>
-    <input type="text" id="r_reboot_body" maxlength="159">
+    <input type="text" id="rebootBody" maxlength="159">
     <label>Wi-Fi toggle path</label>
-    <input type="text" id="r_wifi_path" maxlength="95">
+    <input type="text" id="wifiPath" maxlength="95">
     <label>Wi-Fi toggle body</label>
-    <input type="text" id="r_wifi_body" maxlength="159">
+    <input type="text" id="wifiBody" maxlength="159">
     <button class="b pri adm" onclick="saveRouter()">Save Router Settings</button>
-    <button class="b dng adm" onclick="routerAct('router_reboot')">Reboot Router</button>
-    <button class="b adm" onclick="routerAct('router_wifi')">Toggle Router Wi-Fi</button>
+    <button class="b dng adm" onclick="routerAct('reboot')">Reboot Router</button>
+    <button class="b adm" onclick="routerAct('wifi')">Toggle Router Wi-Fi</button>
     <div id="routerRes" class="ri"></div>
   </div>
 
   <div class="card">
     <h3>Hotspot</h3>
     <label>Hotspot name (SSID)</label>
-    <input type="text" id="ap_ssid" maxlength="32">
+    <input type="text" id="apSsid" maxlength="32">
     <label>Hotspot password (8+ chars, blank to keep)</label>
-    <input type="password" id="ap_pass" maxlength="64">
+    <input type="password" id="apPass" maxlength="64">
     <button class="b pri adm" onclick="saveHotspot()">Save Hotspot</button>
   </div>
 
@@ -243,6 +246,7 @@ th { color: #8b95a1; font-weight: normal; }
     <div id="sysStats">...</div>
     <div class="muted" id="sysIp"></div>
     <button class="b dng adm" style="margin-top:8px" onclick="bootMenu()">Back to Boot Menu</button>
+    <div class="ri">Or hold Select + Start + L1 + R1 on the PS1 pad for one second.</div>
   </div>
 </div>
 
@@ -253,13 +257,13 @@ th { color: #8b95a1; font-weight: normal; }
 <script type="text/javascript">
 /* ===== STRICT ES5: var, function(), XMLHttpRequest, string concatenation ===== */
 
-/* ---- API configuration (edit here if a route or field name differs) ---- */
+/* ---- API routes (match web.c / files.c exactly) ---- */
 var TOKEN_HEADER = 'X-Token';
 var API = {
   status: '/api/status', unlock: '/api/unlock', devices: '/api/devices',
-  settings: '/api/settings', admin: '/api/admin', scan: '/api/scan',
-  share: '/api/share', progress: '/api/progress', list: '/api/list',
-  upload: '/api/upload', fileop: '/api/fileop', file: '/f'
+  claim: '/api/claim', settings: '/api/settings', admin: '/api/admin',
+  scan: '/api/scan', share: '/api/share', progress: '/api/progress',
+  list: '/api/list', upload: '/api/upload', fileop: '/api/fileop', file: '/f'
 };
 
 /* ---- state ---- */
@@ -269,16 +273,20 @@ var curTab = 0;
 var vol = '/usb';
 var pathSegs = [];
 var entries = [];
+var prog = {};
 var volState = { usb: null, sd: null };
 var devData = null;
 var tStat = null, tDev = null, tChat = null, tScan = null;
 var liveScan = false;
 var scanList = [];
+var scanBest = 0;
 var pinned = {};
 var apHist = {};
 var clipDirty = false;
-var lastChatCount = -1;
+var lastChatSig = '';
 var uploading = false;
+var setLoaded = false;
+var pv = null, pvPath = '', pvLast = 0;
 
 /* ---- helpers ---- */
 function $(id) { return document.getElementById(id); }
@@ -336,19 +344,12 @@ function fmtTime(sec) {
   return (h > 0 ? h + ':' + pad2(m) : m) + ':' + pad2(s);
 }
 
-function fmtDate(t) {
-  t = num(t);
-  if (t <= 0) { return ''; }
-  var d = new Date(t * 1000);
-  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
-}
-
 function toast(msg) {
   var t = $('toast');
   t.innerHTML = esc(msg);
   t.style.display = 'block';
   if (toast.tm) { clearTimeout(toast.tm); }
-  toast.tm = setTimeout(function () { t.style.display = 'none'; }, 3200);
+  toast.tm = setTimeout(function () { t.style.display = 'none'; }, 3500);
 }
 
 function copyText(txt) {
@@ -368,7 +369,7 @@ function linkify(s) {
   return esc(s).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank">$1</a>');
 }
 
-/* ---- XHR wrapper: cb(err, data, xhr) ---- */
+/* ---- XHR wrapper: cb(err, jsonOrNull, xhr). Plain-text replies are in xhr.responseText ---- */
 function xhr(method, url, body, cb, opt) {
   var x = new XMLHttpRequest();
   opt = opt || {};
@@ -382,18 +383,15 @@ function xhr(method, url, body, cb, opt) {
   }
   if (opt.onprogress && x.upload) { x.upload.onprogress = opt.onprogress; }
   x.onreadystatechange = function () {
-    var d = null, msg;
+    var d = null, txt, msg;
     if (x.readyState !== 4) { return; }
-    try { d = JSON.parse(x.responseText); } catch (e) { d = null; }
+    txt = x.responseText || '';
+    try { d = JSON.parse(txt); } catch (e) { d = null; }
     if (x.status === 0) { cb('No connection', null, x); return; }
-    if (x.status === 401 || x.status === 403) { lockLocal(); }
-    if (x.status >= 200 && x.status < 300) {
-      cb(null, d, x);
-    } else {
-      msg = pick(d, ['error', 'msg', 'message'], null);
-      if (!msg) { msg = (x.status === 401 || x.status === 403) ? 'PIN required' : 'HTTP ' + x.status; }
-      cb(msg, d, x);
-    }
+    if (x.status >= 200 && x.status < 300) { cb(null, d, x); return; }
+    if (x.status === 401) { lockLocal(); }
+    msg = (txt && txt.length < 140 && txt.charAt(0) !== '<') ? txt : ('HTTP ' + x.status);
+    cb(msg, d, x);
   };
   x.send(body === undefined ? null : body);
   return x;
@@ -401,6 +399,15 @@ function xhr(method, url, body, cb, opt) {
 
 function getJ(url, cb) { return xhr('GET', url, null, cb); }
 function postF(url, obj, cb) { return xhr('POST', url, form(obj), cb); }
+
+/* all PIN-protected actions: POST /api/admin with do=... ; reply is plain text */
+function admin(obj, okFallback, after) {
+  postF(API.admin, obj, function (err, d, x) {
+    if (err) { toast(err); return; }
+    toast((x.responseText && x.responseText.length < 140) ? x.responseText : okFallback);
+    if (after) { after(x.responseText); }
+  });
+}
 
 /* ---- admin lock ---- */
 function setLockUi() {
@@ -410,10 +417,18 @@ function setLockUi() {
   document.body.className = unlocked ? '' : 'locked';
 }
 
+function setToken(t) {
+  token = t;
+  unlocked = true;
+  try { window.sessionStorage.setItem('mbtok', t); } catch (e) { }
+  setLockUi();
+}
+
 function lockLocal() {
   unlocked = false;
   token = '';
-  try { document.cookie = 'token=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT'; } catch (e) { }
+  setLoaded = false;
+  try { window.sessionStorage.removeItem('mbtok'); } catch (e) { }
   setLockUi();
 }
 
@@ -424,19 +439,14 @@ function badgeClick() {
 function askPin(after) {
   var p = window.prompt('Enter admin PIN');
   if (p === null || p === '') { return; }
-  postF(API.unlock, { pin: p }, function (err, d) {
+  xhr('POST', API.unlock, form({ pin: p }), function (err, d, x) {
     var t;
-    if (err) { toast(err === 'PIN required' ? 'Wrong PIN' : err); return; }
-    t = pick(d, ['token', 'tok', 'auth'], '');
-    token = t ? String(t) : '';
-    unlocked = true;
-    if (token) {
-      try { document.cookie = 'token=' + token + '; path=/'; } catch (e) { }
-    }
-    setLockUi();
+    if (err) { toast(err); return; }
+    t = (x.responseText || '').replace(/\s+/g, '');
+    if (t.length !== 32) { toast('Unexpected reply from unlock'); return; }
+    setToken(t);
     toast('Unlocked');
     if (curTab === 3) { loadSettings(); }
-    if (curTab === 1) { loadDevices(); }
     if (after) { after(); }
   });
 }
@@ -461,39 +471,31 @@ function showTab(n) {
   stopTimers();
   if (n === 0) { loadStatus(); listDir(); }
   if (n === 1) { loadDevices(); tDev = setInterval(loadDevices, 5000); }
-  if (n === 2) { loadShare(); tChat = setInterval(loadShare, 3000); }
+  if (n === 2) { lastChatSig = ''; loadShare(); tChat = setInterval(loadShare, 3000); }
   if (n === 3) { loadStatus(); if (unlocked) { loadSettings(); } fetchScan(); }
   return false;
 }
 
 /* ---- status ---- */
-function volOf(d, key) {
-  var v = pick(d, [key, 'vol_' + key], null);
-  if (v && typeof v === 'object') { return v; }
-  return {
-    mounted: pick(d, [key + '_mounted', key + '_ok'], false),
-    total: pick(d, [key + '_total'], 0),
-    free: pick(d, [key + '_free'], 0)
-  };
-}
-
 function loadStatus() {
   getJ(API.status, function (err, d) {
-    var heap, ps, cl, un, ip, ssid;
+    var cl, un, ip, ssid, sub;
     if (err || !d) { $('hdrsub').innerHTML = 'offline'; return; }
-    volState.usb = volOf(d, 'usb');
-    volState.sd = volOf(d, 'sd');
-    heap = pick(d, ['heap_free', 'free_heap', 'heap', 'heap_internal'], 0);
-    ps = pick(d, ['psram_free', 'free_psram', 'psram'], 0);
-    cl = pick(d, ['clients', 'sta_count', 'stations'], 0);
-    un = pick(d, ['unknown', 'unknown_count'], 0);
-    ip = pick(d, ['sta_ip', 'ip'], '');
-    ssid = pick(d, ['ap_ssid', 'ssid'], '');
-    $('hdrsub').innerHTML = esc(ssid) + (ssid ? ' | ' : '') + cl + ' device' + (cl === 1 ? '' : 's');
-    $('sysStats').innerHTML = 'Free heap: <b>' + fmtBytes(heap) + '</b><br>Free PSRAM: <b>' + fmtBytes(ps) + '</b>';
-    $('sysIp').innerHTML = ip ? 'Upstream Wi-Fi IP: ' + esc(ip) : 'Not connected to upstream Wi-Fi';
-    $('devAlert').innerHTML = (num(un) > 0) ? '<span class="al">' + un + '</span>' : '';
+    volState.usb = d.usb || { mounted: false, total: 0, free: 0 };
+    volState.sd = d.sd || { mounted: false, total: 0, free: 0 };
+    cl = num(d.clients);
+    un = num(d.unknown);
+    ip = d.staIp || '';
+    ssid = d.staSsid || '';
+    if (unlocked && d.unlocked === false) { lockLocal(); }
+    sub = cl + ' device' + (cl === 1 ? '' : 's');
+    if (ip) { sub += ' | online'; }
+    $('hdrsub').innerHTML = esc(sub);
+    $('sysStats').innerHTML = 'Free heap: <b>' + fmtBytes(d.heap) + '</b><br>Free PSRAM: <b>' + fmtBytes(d.psram) + '</b>' + (d.nvsOk === false ? '<br><span class="bad">Settings storage error: changes will not be saved</span>' : '');
+    $('sysIp').innerHTML = ip ? 'Upstream Wi-Fi: ' + esc(ssid) + ' (' + esc(ip) + ')' : (ssid ? 'Upstream Wi-Fi: ' + esc(ssid) + ' (not connected)' : 'Not connected to upstream Wi-Fi');
+    $('devAlert').innerHTML = (un > 0) ? '<span class="al">' + un + '</span>' : '';
     renderVol();
+    if (curTab === 0 && entries.length === 0 && $('fileList').innerHTML.indexOf('Loading') === 0) { renderFiles(); }
   });
 }
 
@@ -520,6 +522,7 @@ function renderVol() {
 function setVol(v) {
   vol = v;
   pathSegs = [];
+  closePlayer();
   renderVol();
   listDir();
 }
@@ -548,24 +551,17 @@ function openDir(i) {
   return false;
 }
 
-function normEntry(e) {
-  var t = pick(e, ['type'], '');
-  return {
-    name: String(pick(e, ['name', 'n'], '')),
-    dir: (e.dir === true || e.is_dir === true || e.isdir === true || e.d === 1 || e.dir === 1 || t === 'dir' || t === 'd' || t === 'folder'),
-    size: num(pick(e, ['size', 's'], 0)),
-    mtime: num(pick(e, ['mtime', 'time', 't'], 0)),
-    pos: num(pick(e, ['pos', 'position', 'resume'], 0)),
-    dur: num(pick(e, ['dur', 'duration'], 0)),
-    watched: !!pick(e, ['watched', 'done'], false)
-  };
-}
-
 function isMedia(name) {
   var m = /\.([a-z0-9]+)$/i.exec(name);
   var ext = m ? m[1].toLowerCase() : '';
   var list = ',mp4,mkv,avi,mov,webm,m4v,ts,wmv,flv,mpg,mpeg,3gp,mp3,flac,wav,aac,ogg,m4a,opus,wma,';
   return list.indexOf(',' + ext + ',') >= 0;
+}
+
+function isAudio(name) {
+  var m = /\.([a-z0-9]+)$/i.exec(name);
+  var ext = m ? m[1].toLowerCase() : '';
+  return ',mp3,flac,wav,aac,ogg,m4a,opus,wma,'.indexOf(',' + ext + ',') >= 0;
 }
 
 function sortEntries(a, b) {
@@ -578,68 +574,48 @@ function listDir() {
   var dir = curDir();
   renderCrumbs();
   $('fileList').innerHTML = 'Loading...';
-  getJ(API.list + '?path=' + encodeURIComponent(dir), function (err, d) {
-    var arr, i;
-    if (err) { $('fileList').innerHTML = '<span class="bad">' + esc(err) + '</span>'; entries = []; return; }
-    arr = isArr(d) ? d : pick(d, ['files', 'entries', 'items', 'list'], []);
+  getJ(API.list + '?p=' + encodeURIComponent(dir), function (err, d) {
+    var arr, i, e;
     entries = [];
-    for (i = 0; i < arr.length; i++) { entries.push(normEntry(arr[i])); }
+    if (err) { $('fileList').innerHTML = '<span class="bad">' + esc(err) + '</span>'; return; }
+    arr = d ? pick(d, ['items'], []) : [];
+    for (i = 0; i < arr.length; i++) {
+      e = arr[i];
+      if (String(e.n).charAt(0) === '.') { continue; }
+      entries.push({ name: String(e.n), dir: !!e.d, size: num(e.s) });
+    }
     entries.sort(sortEntries);
     renderFiles();
-    loadProgress(dir);
+    loadProgress();
   });
 }
 
-function loadProgress(dir) {
-  getJ(API.progress + '?path=' + encodeURIComponent(dir), function (err, d) {
-    var arr, k, i, j, p, nm, v;
+function loadProgress() {
+  var drive = (vol === '/usb') ? 'usb' : 'sd';
+  getJ(API.progress + '?drive=' + drive, function (err, d) {
     if (err || !d) { return; }
-    arr = [];
-    if (isArr(d)) { arr = d; }
-    else if (isArr(d.items)) { arr = d.items; }
-    else if (isArr(d.progress)) { arr = d.progress; }
-    else {
-      v = d.items || d.progress || d;
-      for (k in v) {
-        if (v.hasOwnProperty(k) && v[k] && typeof v[k] === 'object') {
-          p = v[k];
-          if (p.path === undefined && p.name === undefined) { p.path = k; }
-          arr.push(p);
-        }
-      }
-    }
-    for (i = 0; i < arr.length; i++) {
-      p = arr[i];
-      nm = String(pick(p, ['name', 'path'], ''));
-      nm = nm.substring(nm.lastIndexOf('/') + 1);
-      for (j = 0; j < entries.length; j++) {
-        if (entries[j].name === nm && !entries[j].dir) {
-          entries[j].pos = num(pick(p, ['pos', 'position', 'resume'], entries[j].pos));
-          entries[j].dur = num(pick(p, ['dur', 'duration'], entries[j].dur));
-          if (pick(p, ['watched', 'done'], false)) { entries[j].watched = true; }
-        }
-      }
-    }
+    prog = d;
     renderFiles();
   });
+}
+
+function progFor(e) {
+  var a = prog[curDir() + '/' + e.name];
+  if (!a || !isArr(a)) { return { pos: 0, watched: false }; }
+  return { pos: num(a[0]), watched: num(a[1]) === 1 };
 }
 
 function progText(e) {
-  var pct;
-  if (e.watched) { return '<span class="ok">Watched</span>'; }
-  if (e.pos > 5 && e.dur > 0) {
-    pct = Math.min(100, Math.round(e.pos * 100 / e.dur));
-    if (pct >= 95) { return '<span class="ok">Watched</span>'; }
-    return '<span class="warn">Resume at ' + fmtTime(e.pos) + ' (' + pct + '%)</span>';
-  }
-  if (e.pos > 5) { return '<span class="warn">Resume at ' + fmtTime(e.pos) + '</span>'; }
+  var p = progFor(e);
+  if (p.watched) { return '<span class="ok">Watched</span>'; }
+  if (p.pos > 5) { return '<span class="warn">Resume at ' + fmtTime(p.pos) + '</span>'; }
   return '';
 }
 
 function streamPath(e) { return API.file + encPath(curDir() + '/' + e.name); }
 
 function renderFiles() {
-  var h = '', i, e, info, pt, dt;
+  var h = '', i, e, pt;
   var v = (vol === '/usb') ? volState.usb : volState.sd;
   if (v && !v.mounted) {
     $('fileList').innerHTML = '<span class="bad">' + (vol === '/usb' ? 'USB' : 'SD') + ' is not mounted.</span>';
@@ -653,16 +629,15 @@ function renderFiles() {
         '<button class="b sm adm" onclick="renameItem(' + i + ')">Rename</button>' +
         '<button class="b sm dng adm" onclick="deleteItem(' + i + ')">Delete</button></div></div>';
     } else {
-      dt = fmtDate(e.mtime);
-      info = fmtBytes(e.size) + (dt ? ' | ' + dt : '');
       pt = progText(e);
       h += '<div class="row"><div class="rn">' + esc(e.name) + '</div>' +
-        '<div class="ri">' + info + (pt ? ' | ' + pt : '') + '</div><div>';
+        '<div class="ri">' + fmtBytes(e.size) + (pt ? ' | ' + pt : '') + '</div><div>';
       if (isMedia(e.name)) {
-        h += '<a class="b sm pri" target="_blank" href="' + streamPath(e) + (e.pos > 5 && !e.watched ? '#t=' + Math.floor(e.pos) : '') + '">Stream / Play</a>' +
+        h += '<button class="b sm pri" onclick="playItem(' + i + ')">Play</button>' +
+          '<a class="b sm" target="_blank" href="' + streamPath(e) + '">Stream</a>' +
           '<button class="b sm" onclick="copyStream(' + i + ')">Copy Stream URL</button>';
       }
-      h += '<a class="b sm" href="' + streamPath(e) + '?dl=1&amp;download=1" download="' + esc(e.name) + '">Download</a>' +
+      h += '<a class="b sm" href="' + streamPath(e) + '?dl=1" download="' + esc(e.name) + '">Download</a>' +
         '<button class="b sm adm" onclick="renameItem(' + i + ')">Rename</button>' +
         '<button class="b sm dng adm" onclick="deleteItem(' + i + ')">Delete</button></div></div>';
     }
@@ -674,8 +649,66 @@ function copyStream(i) {
   copyText('http://' + window.location.host + streamPath(entries[i]));
 }
 
-function fileop(obj, okMsg) {
-  postF(API.fileop, obj, function (err) {
+/* ---- in-page player that remembers where you stopped ---- */
+function playItem(i) {
+  var e = entries[i], vp = curDir() + '/' + e.name, pr = progFor(e), src = API.file + encPath(vp);
+  var tag = isAudio(e.name) ? 'audio' : 'video';
+  closePlayer();
+  $('playerCard').style.display = 'block';
+  $('playerBox').innerHTML = '<div class="rn">' + esc(e.name) + '</div>' +
+    '<' + tag + ' id="pv" controls autoplay style="width:100%;background:#000;margin-top:6px" src="' + src + '"></' + tag + '>' +
+    '<div style="margin-top:6px"><button class="b sm" onclick="closePlayer()">Close player</button>' +
+    '<a class="b sm" target="_blank" href="' + src + '">Open stream in new tab</a></div>' +
+    '<div class="ri">' + (pr.pos > 5 && !pr.watched ? 'Resuming at ' + fmtTime(pr.pos) : '') + '</div>';
+  pv = $('pv');
+  pvPath = vp;
+  pvLast = 0;
+  pv.onloadedmetadata = function () {
+    if (pr.pos > 5 && !pr.watched && pv.duration && pr.pos < pv.duration - 5) {
+      try { pv.currentTime = pr.pos; } catch (ex) { }
+    }
+  };
+  pv.ontimeupdate = function () {
+    var n = new Date().getTime();
+    if (n - pvLast > 8000) { pvLast = n; saveProg(false); }
+  };
+  pv.onpause = function () { saveProg(false); };
+  pv.onended = function () { saveProg(true); };
+  window.scrollTo(0, 0);
+}
+
+function saveProg(done) {
+  var t, w, path;
+  if (!pv || !pvPath) { return; }
+  t = Math.floor(pv.currentTime || 0);
+  w = done ? 1 : 0;
+  if (!done && pv.duration && t >= pv.duration - 10) { w = 1; }
+  path = pvPath;
+  postF(API.progress, { drive: (path.indexOf('/usb/') === 0 ? 'usb' : 'sd'), p: path, t: t, w: w }, function (err) {
+    if (!err) { prog[path] = [t, w]; }
+  });
+}
+
+function closePlayer() {
+  if (pv) {
+    saveProg(false);
+    pv.onpause = null;
+    pv.ontimeupdate = null;
+    pv.onended = null;
+    try { pv.pause(); } catch (e) { }
+    pv = null;
+  }
+  $('playerBox').innerHTML = '';
+  $('playerCard').style.display = 'none';
+  pvPath = '';
+  if (entries.length) { renderFiles(); }
+}
+
+/* ---- file operations: /api/fileop?op=...&p=...&to=... (PIN required) ---- */
+function fileop(op, p, to, okMsg) {
+  var u = API.fileop + '?op=' + op + '&p=' + encodeURIComponent(p);
+  if (to) { u += '&to=' + encodeURIComponent(to); }
+  xhr('POST', u, null, function (err) {
     if (err) { toast(err); return; }
     toast(okMsg);
     listDir();
@@ -689,7 +722,7 @@ function newFolder() {
     if (!n) { return; }
     n = n.replace(/^\s+|\s+$/g, '');
     if (!n || n.indexOf('/') >= 0) { toast('Invalid name'); return; }
-    fileop({ op: 'mkdir', path: curDir() + '/' + n }, 'Folder created');
+    fileop('mkdir', curDir() + '/' + n, '', 'Folder created');
   });
 }
 
@@ -700,7 +733,7 @@ function renameItem(i) {
     if (!n || n === e.name) { return; }
     n = n.replace(/^\s+|\s+$/g, '');
     if (!n || n.indexOf('/') >= 0) { toast('Invalid name'); return; }
-    fileop({ op: 'rename', path: curDir() + '/' + e.name, name: n, to: curDir() + '/' + n }, 'Renamed');
+    fileop('rename', curDir() + '/' + e.name, curDir() + '/' + n, 'Renamed');
   });
 }
 
@@ -708,7 +741,7 @@ function deleteItem(i) {
   need(function () {
     var e = entries[i];
     if (!window.confirm('Delete ' + (e.dir ? 'folder ' : '') + e.name + '? This cannot be undone.')) { return; }
-    fileop({ op: 'delete', path: curDir() + '/' + e.name }, 'Deleted');
+    fileop('delete', curDir() + '/' + e.name, '', 'Deleted');
   });
 }
 
@@ -726,7 +759,7 @@ function doUpload() {
   $('upBox').style.display = 'block';
   $('upTxt').innerHTML = 'Uploading ' + esc(f.name) + ' (' + fmtBytes(f.size) + ')...';
   $('upBar').style.width = '0%';
-  xhr('POST', API.upload + '?path=' + encodeURIComponent(target) + '&name=' + encodeURIComponent(f.name), f, function (err) {
+  xhr('POST', API.upload + '?p=' + encodeURIComponent(target), f, function (err) {
     uploading = false;
     $('upFile').value = '';
     if (err) { $('upTxt').innerHTML = '<span class="bad">Upload failed: ' + esc(err) + '</span>'; return; }
@@ -746,20 +779,6 @@ function doUpload() {
 }
 
 /* ---- Tab 2: devices ---- */
-function normLive(x) {
-  var name = String(pick(x, ['name', 'label'], ''));
-  var known = pick(x, ['known', 'saved', 'named'], null);
-  return {
-    name: name,
-    host: String(pick(x, ['host', 'hostname', 'hint', 'ua'], '')),
-    ip: String(pick(x, ['ip'], '')),
-    rssi: num(pick(x, ['rssi'], 0)),
-    mac: String(pick(x, ['mac'], '')),
-    me: !!pick(x, ['me', 'self', 'viewer', 'you', 'is_me'], false),
-    known: (known === null) ? (name !== '') : !!known
-  };
-}
-
 function rssiPct(r) {
   var p = Math.round((num(r) + 100) * 100 / 60);
   if (p < 3) { p = 3; }
@@ -783,34 +802,40 @@ function loadDevices() {
 
 function renderDevices() {
   var d = devData, live = [], saved = [], arrL, arrS, i, x, h, me = null, unk = 0, p;
-  arrL = isArr(d) ? d : pick(d, ['devices', 'live', 'clients', 'stations'], []);
-  arrS = isArr(d) ? [] : pick(d, ['named', 'saved', 'names', 'saved_devices'], []);
+  arrL = pick(d, ['live'], []);
+  arrS = pick(d, ['saved'], []);
   for (i = 0; i < arrL.length; i++) {
-    x = normLive(arrL[i]);
+    x = {
+      name: String(arrL[i].name || ''),
+      host: String(arrL[i].hint || ''),
+      ip: String(arrL[i].ip || ''),
+      rssi: num(arrL[i].rssi),
+      mac: String(arrL[i].mac || ''),
+      me: !!arrL[i].me
+    };
+    x.known = (x.name !== '');
     live.push(x);
     if (x.me && !x.known) { me = x; }
     if (!x.known) { unk++; }
   }
   for (i = 0; i < arrS.length; i++) {
-    saved.push({ name: String(pick(arrS[i], ['name'], '')), mac: String(pick(arrS[i], ['mac'], '')) });
+    saved.push({ name: String(arrS[i].name || ''), mac: String(arrS[i].mac || '') });
   }
   window.liveDevs = live;
   window.savedDevs = saved;
 
-  /* banner */
   if (me) {
     $('banner').style.display = 'block';
     $('bannerTxt').innerHTML = '<b>This device is not saved.</b><br>MAC ' + esc(me.mac) + ' | ' + esc(me.ip) + '<br>Give it a name so you can recognise it.';
     $('claimBtn').style.display = 'inline-block';
   } else if (unk > 0) {
     $('banner').style.display = 'block';
-    $('bannerTxt').innerHTML = '<b>' + unk + ' unknown device' + (unk === 1 ? '' : 's') + ' connected.</b> Open Claim on the device itself to name it.';
+    $('bannerTxt').innerHTML = '<b>' + unk + ' unknown device' + (unk === 1 ? '' : 's') + ' connected.</b> Open this page on that device and tap Claim, or name it in Saved devices.';
     $('claimBtn').style.display = 'none';
   } else {
     $('banner').style.display = 'none';
   }
 
-  /* live list */
   $('liveCount').innerHTML = '(' + live.length + ')';
   if (!live.length) { $('liveList').innerHTML = '<span class="muted">No devices connected.</span>'; }
   else {
@@ -819,13 +844,12 @@ function renderDevices() {
       x = live[i];
       p = rssiPct(x.rssi);
       h += '<div class="row"><div class="rn"><b>' + esc(x.name || 'Unknown device') + '</b>' + (x.me ? ' <span class="ok">(this device)</span>' : '') + (x.known ? '' : ' <span class="warn">unknown</span>') + '</div>' +
-        '<div class="ri">' + esc(x.host || 'no hostname') + ' | ' + esc(x.ip) + ' | ' + esc(x.mac) + '</div>' +
+        '<div class="ri">' + esc(x.host || 'no hostname hint') + ' | ' + esc(x.ip) + ' | ' + esc(x.mac) + '</div>' +
         '<div style="width:60%;display:inline-block;vertical-align:middle"><div class="bar"><div style="width:' + p + '%;background:' + rssiColor(x.rssi) + '"></div></div></div> <span class="muted">' + x.rssi + ' dBm</span></div>';
     }
     $('liveList').innerHTML = h;
   }
 
-  /* saved list */
   $('savedCount').innerHTML = '(' + saved.length + '/20)';
   if (!saved.length) { $('savedList').innerHTML = '<span class="muted">No saved devices yet.</span>'; }
   else {
@@ -840,8 +864,9 @@ function renderDevices() {
   }
 }
 
-function devPost(obj, okMsg) {
-  postF(API.devices, obj, function (err) {
+function devAdmin(obj, okMsg) {
+  obj['do'] = 'device';
+  postF(API.admin, obj, function (err) {
     if (err) { toast(err); return; }
     toast(okMsg);
     loadDevices();
@@ -849,15 +874,20 @@ function devPost(obj, okMsg) {
   });
 }
 
+/* quick claim: no PIN, the server saves the MAC of the device that asks */
 function claimMe() {
-  var n, mac = '', i;
+  var n;
   if (window.savedDevs && window.savedDevs.length >= 20) { toast('Saved list is full (20). Forget one first.'); return; }
   n = window.prompt('Name for this device');
   if (!n) { return; }
   n = n.replace(/^\s+|\s+$/g, '');
   if (!n) { return; }
-  for (i = 0; i < window.liveDevs.length; i++) { if (window.liveDevs[i].me) { mac = window.liveDevs[i].mac; } }
-  devPost({ action: 'claim', op: 'claim', name: n, mac: mac }, 'Device saved');
+  postF(API.claim, { name: n }, function (err) {
+    if (err) { toast(err); return; }
+    toast('Device saved');
+    loadDevices();
+    loadStatus();
+  });
 }
 
 function renameSaved(i) {
@@ -865,13 +895,13 @@ function renameSaved(i) {
     var s = window.savedDevs[i];
     var n = window.prompt('New name', s.name);
     if (!n || n === s.name) { return; }
-    devPost({ action: 'rename', op: 'rename', mac: s.mac, name: n }, 'Renamed');
+    devAdmin({ op: 'name', mac: s.mac, name: n }, 'Renamed');
   });
 }
 
 function relinkSaved(i) {
   need(function () {
-    var s = window.savedDevs[i], live = window.liveDevs, j, txt = '', c, mac = '';
+    var s = window.savedDevs[i], live = window.liveDevs, j, txt = '', c;
     if (!live.length) { toast('No live devices to link to'); return; }
     for (j = 0; j < live.length; j++) {
       txt += (j + 1) + ') ' + (live[j].name || live[j].host || 'Unknown') + ' ' + live[j].mac + '\n';
@@ -880,8 +910,7 @@ function relinkSaved(i) {
     if (!c) { return; }
     j = parseInt(c, 10) - 1;
     if (isNaN(j) || j < 0 || j >= live.length) { toast('Invalid choice'); return; }
-    mac = live[j].mac;
-    devPost({ action: 'relink', op: 'relink', mac: s.mac, old_mac: s.mac, new_mac: mac, name: s.name }, 'MAC re-linked');
+    devAdmin({ op: 'relink', mac: s.mac, to: live[j].mac }, 'MAC re-linked');
   });
 }
 
@@ -889,36 +918,41 @@ function forgetSaved(i) {
   need(function () {
     var s = window.savedDevs[i];
     if (!window.confirm('Forget ' + s.name + '?')) { return; }
-    devPost({ action: 'forget', op: 'forget', mac: s.mac }, 'Forgotten');
+    devAdmin({ op: 'forget', mac: s.mac }, 'Forgotten');
   });
 }
 
-/* ---- Tab 3: share + chat ---- */
+/* ---- Tab 3: share + chat (server stores chat lines as "Name: text") ---- */
 function loadShare() {
   getJ(API.share, function (err, d) {
-    var clip, chat, h = '', i, m, box, atBottom;
+    var clip, chat, h = '', i, m, c, box, atBottom, sig;
     if (err || !d) { return; }
-    clip = String(pick(d, ['clip', 'text', 'clipboard'], ''));
+    clip = String(pick(d, ['clip'], ''));
     if (!clipDirty && document.activeElement !== $('clipTxt')) { $('clipTxt').value = clip; }
     $('clipLinks').innerHTML = clip ? linkify(clip) : '';
-    chat = pick(d, ['chat', 'messages', 'msgs'], []);
+    chat = pick(d, ['chat'], []);
     if (!isArr(chat)) { chat = []; }
-    if (chat.length === lastChatCount) { return; }
-    lastChatCount = chat.length;
+    sig = chat.length + '|' + (chat.length ? chat[chat.length - 1] : '');
+    if (sig === lastChatSig) { return; }
+    lastChatSig = sig;
     for (i = 0; i < chat.length; i++) {
-      m = chat[i];
-      h += '<div class="msg"><b>' + esc(pick(m, ['name', 'from', 'user'], 'anon')) + '</b>: ' + linkify(pick(m, ['msg', 'text', 'message'], '')) + '</div>';
+      m = String(chat[i]);
+      c = m.indexOf(': ');
+      if (c > 0) {
+        h += '<div class="msg"><b>' + esc(m.substring(0, c)) + '</b>: ' + linkify(m.substring(c + 2)) + '</div>';
+      } else {
+        h += '<div class="msg">' + linkify(m) + '</div>';
+      }
     }
     box = $('chatlog');
     atBottom = (box.scrollTop + box.clientHeight + 40 >= box.scrollHeight);
     box.innerHTML = h || '<span class="muted">No messages yet.</span>';
-    if (atBottom || lastChatCount === chat.length) { box.scrollTop = box.scrollHeight; }
+    if (atBottom || !lastChatSig) { box.scrollTop = box.scrollHeight; }
   });
 }
 
 function clipSave() {
-  var t = $('clipTxt').value;
-  postF(API.share, { kind: 'clip', type: 'clip', text: t, clip: t }, function (err) {
+  postF(API.share, { clip: $('clipTxt').value }, function (err) {
     if (err) { toast(err); return; }
     clipDirty = false;
     toast('Saved');
@@ -939,39 +973,21 @@ function chatSend() {
   var n = $('chatName').value.replace(/^\s+|\s+$/g, '');
   var m = $('chatMsg').value.replace(/^\s+|\s+$/g, '');
   if (!m) { return; }
-  if (!n) { n = 'guest'; }
   try { window.sessionStorage.setItem('mbname', n); } catch (e) { }
-  postF(API.share, { kind: 'chat', type: 'chat', name: n, msg: m, text: m }, function (err) {
+  postF(API.share, { msg: m, name: n }, function (err) {
     if (err) { toast(err); return; }
     $('chatMsg').value = '';
-    lastChatCount = -1;
+    lastChatSig = '';
     loadShare();
   });
 }
 
 /* ---- Tab 4: Wi-Fi analyzer ---- */
-var AUTH_NAMES = ['Open', 'WEP', 'WPA', 'WPA2', 'WPA/WPA2', 'WPA2-Ent', 'WPA3', 'WPA2/WPA3'];
-
-function normAp(a) {
-  var au = pick(a, ['auth', 'security', 'authmode', 'enc'], 0), name, open;
-  if (typeof au === 'number') { name = AUTH_NAMES[au] || ('Mode ' + au); open = (au === 0); }
-  else { name = String(au); open = (name.toLowerCase() === 'open' || name === ''); if (name === '') { name = 'Open'; } }
-  return {
-    ssid: String(pick(a, ['ssid', 'name'], '')),
-    bssid: String(pick(a, ['bssid', 'mac'], '')),
-    ch: parseInt(pick(a, ['channel', 'ch', 'primary'], 0), 10) || 0,
-    rssi: num(pick(a, ['rssi', 'signal'], -100)),
-    sec: name,
-    open: open
-  };
-}
-
 function scanNow() {
   $('scanStat').innerHTML = 'Scanning...';
   getJ(API.scan + '?start=1', function (err, d) {
     if (err) { $('scanStat').innerHTML = '<span class="bad">' + esc(err) + '</span>'; return; }
     setTimeout(fetchScan, 3500);
-    if (d) { applyScan(d); }
   });
 }
 
@@ -983,16 +999,23 @@ function fetchScan() {
 }
 
 function applyScan(d) {
-  var arr = isArr(d) ? d : pick(d, ['aps', 'list', 'results', 'networks', 'scan'], []), i, a, h;
-  if (!isArr(arr)) { arr = []; }
+  var arr = pick(d, ['aps'], []), i, a, h, s;
   scanList = [];
+  scanBest = num(d.best);
   for (i = 0; i < arr.length; i++) {
-    a = normAp(arr[i]);
+    s = String(arr[i].sec || '');
+    a = {
+      ssid: String(arr[i].ssid || ''),
+      bssid: String(arr[i].bssid || ''),
+      ch: parseInt(arr[i].ch, 10) || 0,
+      rssi: num(arr[i].rssi),
+      sec: s,
+      open: (s === 'Open')
+    };
     scanList.push(a);
     h = apHist[a.bssid];
-    if (!h) { h = apHist[a.bssid] = { min: a.rssi, max: a.rssi, prev: a.rssi }; }
-    else { h.prev = h.last === undefined ? h.prev : h.last; }
-    h.last = a.rssi;
+    if (!h) { h = apHist[a.bssid] = { min: a.rssi, max: a.rssi, prev: a.rssi, last: a.rssi }; }
+    else { h.prev = h.last; h.last = a.rssi; }
     if (a.rssi < h.min) { h.min = a.rssi; }
     if (a.rssi > h.max) { h.max = a.rssi; }
   }
@@ -1004,26 +1027,27 @@ function applyScan(d) {
 }
 
 function channelLoads() {
-  var load = [], cnt = [], ch, i, a, dd, w;
+  var load = [], cnt = [], ch, i, a, dd;
   for (ch = 0; ch <= 13; ch++) { load[ch] = 0; cnt[ch] = 0; }
   for (ch = 1; ch <= 13; ch++) {
     for (i = 0; i < scanList.length; i++) {
       a = scanList[i];
       if (a.ch < 1 || a.ch > 13) { continue; }
       dd = Math.abs(a.ch - ch);
-      if (dd <= 4) {
-        w = rssiPct(a.rssi) * (1 - dd / 5);
-        load[ch] += w;
-      }
+      if (dd <= 4) { load[ch] += rssiPct(a.rssi) * (1 - dd / 5); }
       if (dd === 0) { cnt[ch]++; }
     }
   }
   return { load: load, cnt: cnt };
 }
 
+/* the device picks among the non-overlapping channels 1, 6 and 11 */
 function bestChannel() {
-  var r = channelLoads(), best = 1, ch;
-  for (ch = 2; ch <= 13; ch++) { if (r.load[ch] < r.load[best]) { best = ch; } }
+  var r, best, c, list = [1, 6, 11], i;
+  if (scanBest >= 1 && scanBest <= 13) { return scanBest; }
+  r = channelLoads();
+  best = 1;
+  for (i = 1; i < list.length; i++) { c = list[i]; if (r.load[c] < r.load[best]) { best = c; } }
   return best;
 }
 
@@ -1033,10 +1057,10 @@ function renderChannels() {
   for (ch = 1; ch <= 13; ch++) {
     pct = Math.round(r.load[ch] * 100 / mx);
     if (r.load[ch] > 0 && pct < 4) { pct = 4; }
-    h += '<div class="chcol' + (ch === best ? ' best' : '') + '"><div class="cb"><div style="height:' + pct + '%"></div></div>' + ch + '<br>' + (r.cnt[ch] || '') + '</div>';
+    h += '<div class="chcol' + (ch === best ? ' best' : '') + '"><div class="cb"><div style="height:' + pct + '%"></div></div>' + ch + '<br>' + (r.cnt[ch] || '&nbsp;') + '</div>';
   }
   $('chBars').innerHTML = h;
-  $('bestTxt').innerHTML = scanList.length ? 'Least crowded channel: <b class="ok">' + best + '</b> (' + r.cnt[best] + ' AP' + (r.cnt[best] === 1 ? '' : 's') + ' directly on it)' : '<span class="muted">Run a scan to see channel load.</span>';
+  $('bestTxt').innerHTML = scanList.length ? 'Best channel: <b class="ok">' + best + '</b> (' + r.cnt[best] + ' AP' + (r.cnt[best] === 1 ? '' : 's') + ' directly on it)' : '<span class="muted">Run a scan to see channel load.</span>';
 }
 
 function applyBest() {
@@ -1044,10 +1068,7 @@ function applyBest() {
   need(function () {
     var b = bestChannel();
     if (!window.confirm('Switch the hotspot to channel ' + b + '? Connected devices may reconnect.')) { return; }
-    postF(API.settings, { ap_channel: b, channel: b }, function (err) {
-      if (err) { toast(err); return; }
-      toast('Channel set to ' + b);
-    });
+    admin({ 'do': 'channel', ch: b }, 'Channel changed');
   });
 }
 
@@ -1107,11 +1128,8 @@ function renderPins() {
 }
 
 function setUpstream(ssid, pass) {
-  var o = { sta_ssid: ssid, sta_pass: pass, connect: 1 };
-  postF(API.settings, o, function (err) {
-    if (err) { toast(err); return; }
-    toast('Connecting to ' + ssid + '...');
-    setTimeout(loadStatus, 6000);
+  admin({ 'do': 'connect', ssid: ssid, pass: pass }, 'Connecting...', function () {
+    setTimeout(loadStatus, 7000);
   });
 }
 
@@ -1135,61 +1153,60 @@ function connectHidden() {
   });
 }
 
-/* ---- settings: router, hotspot, PIN, system ---- */
-var SET_FIELDS = ['r_ip', 'r_user', 'r_login_path', 'r_login_body', 'r_reboot_path', 'r_reboot_body', 'r_wifi_path', 'r_wifi_body', 'ap_ssid'];
+function forgetUpstream() {
+  need(function () {
+    if (!window.confirm('Disconnect from the upstream Wi-Fi and forget it?')) { return; }
+    setUpstream('', '');
+  });
+}
+
+/* ---- settings: router, hotspot, PIN, system (do=settings) ---- */
+var SET_FIELDS = ['apSsid', 'rIp', 'rUser', 'loginPath', 'loginBody', 'rebootPath', 'rebootBody', 'wifiPath', 'wifiBody'];
 
 function loadSettings() {
   getJ(API.settings, function (err, d) {
     var i, v;
-    if (err || !d) { $('setNote').innerHTML = 'Could not load settings: ' + esc(err || 'no data'); return; }
+    if (err || !d) { setLoaded = false; $('setNote').innerHTML = 'Could not load settings: ' + esc(err || 'no data'); return; }
     for (i = 0; i < SET_FIELDS.length; i++) {
       v = d[SET_FIELDS[i]];
       if (v !== undefined && v !== null) { $(SET_FIELDS[i]).value = v; }
     }
+    setLoaded = true;
     $('setNote').innerHTML = 'Loaded. Leave password blank to keep it.';
   });
 }
 
 function saveRouter() {
   need(function () {
-    var o = {}, i, k;
-    for (i = 0; i < SET_FIELDS.length - 1; i++) { k = SET_FIELDS[i]; o[k] = $(k).value; }
-    if ($('r_pass').value) { o.r_pass = $('r_pass').value; }
-    postF(API.settings, o, function (err) {
-      if (err) { toast(err); return; }
-      $('r_pass').value = '';
-      toast('Router settings saved');
-    });
+    var o = { 'do': 'settings' }, i, k;
+    if (!setLoaded) { toast('Settings are still loading. Open this tab again in a moment.'); loadSettings(); return; }
+    for (i = 1; i < SET_FIELDS.length; i++) { k = SET_FIELDS[i]; o[k] = $(k).value; }
+    if ($('rPass').value) { o.rPass = $('rPass').value; }
+    admin(o, 'Router settings saved', function () { $('rPass').value = ''; });
   });
 }
 
 function routerAct(action) {
   need(function () {
-    var label = (action === 'router_reboot') ? 'Reboot the router?' : 'Toggle the router Wi-Fi?';
+    var label = (action === 'reboot') ? 'Reboot the router?' : 'Toggle the router Wi-Fi?';
     if (!window.confirm(label)) { return; }
     $('routerRes').innerHTML = 'Sending...';
-    postF(API.admin, { action: action, op: action }, function (err, d) {
-      var st;
+    postF(API.admin, { 'do': action }, function (err, d, x) {
       if (err) { $('routerRes').innerHTML = '<span class="bad">' + esc(err) + '</span>'; return; }
-      st = pick(d, ['status', 'code', 'http'], '');
-      $('routerRes').innerHTML = '<span class="ok">Router replied' + (st !== '' ? ' (HTTP ' + esc(st) + ')' : '') + '.</span>';
+      $('routerRes').innerHTML = '<span class="ok">' + esc(x.responseText) + '</span>';
     });
   });
 }
 
 function saveHotspot() {
   need(function () {
-    var s = $('ap_ssid').value.replace(/^\s+|\s+$/g, ''), p = $('ap_pass').value;
+    var s = $('apSsid').value.replace(/^\s+|\s+$/g, ''), p = $('apPass').value, o;
     if (!s) { toast('Enter a hotspot name'); return; }
     if (p && p.length < 8) { toast('Password must be 8+ characters'); return; }
     if (!window.confirm('Save hotspot settings? Devices may need to reconnect.')) { return; }
-    var o = { ap_ssid: s };
-    if (p) { o.ap_pass = p; }
-    postF(API.settings, o, function (err) {
-      if (err) { toast(err); return; }
-      $('ap_pass').value = '';
-      toast('Hotspot saved');
-    });
+    o = { 'do': 'settings', apSsid: s };
+    if (p) { o.apPass = p; }
+    admin(o, 'Hotspot saved', function () { $('apPass').value = ''; });
   });
 }
 
@@ -1198,12 +1215,11 @@ function savePin() {
     var a = $('pinNew').value, b = $('pinNew2').value;
     if (a.length < 4) { toast('PIN needs 4+ characters'); return; }
     if (a !== b) { toast('PINs do not match'); return; }
-    postF(API.settings, { pin: a }, function (err) {
+    postF(API.admin, { 'do': 'settings', pin: a }, function (err) {
       if (err) { toast(err); return; }
       $('pinNew').value = '';
       $('pinNew2').value = '';
-      lockLocal();
-      toast('PIN changed. Unlock again with the new PIN.');
+      toast('PIN changed');
     });
   });
 }
@@ -1211,18 +1227,16 @@ function savePin() {
 function bootMenu() {
   need(function () {
     if (!window.confirm('Leave MediaBox and return to the boot menu? The web UI will go offline.')) { return; }
-    postF(API.admin, { action: 'boot_menu', op: 'boot_menu' }, function (err) {
-      if (err) { toast(err); return; }
-      toast('Returning to boot menu...');
-    });
+    admin({ 'do': 'bootmenu' }, 'Restarting into the Boot Menu');
   });
 }
 
 /* ---- init ---- */
 (function () {
-  var n = '';
-  try { n = window.sessionStorage.getItem('mbname') || ''; } catch (e) { n = ''; }
+  var n = '', t = '';
+  try { n = window.sessionStorage.getItem('mbname') || ''; t = window.sessionStorage.getItem('mbtok') || ''; } catch (e) { n = ''; t = ''; }
   $('chatName').value = n;
+  if (t.length === 32) { token = t; unlocked = true; }
   setLockUi();
   loadStatus();
   tStat = setInterval(loadStatus, 10000);

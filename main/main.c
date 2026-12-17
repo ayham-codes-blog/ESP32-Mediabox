@@ -31,4 +31,5 @@ void app_main(void)
     storage_init();
     web_start();
     tft_start();
+    pad_start();
 }
