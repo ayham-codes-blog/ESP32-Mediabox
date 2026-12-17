@@ -1,0 +1,87 @@
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "esp_http_server.h"
+#include "cJSON.h"
+#include "ff.h"
+
+#define PATH_LEN   512
+#define MAX_NAMED  20
+#define AP_IP      "192.168.4.1"
+
+/* ---- settings (config.c) ---- */
+typedef struct {
+    uint32_t version;
+    char ap_ssid[33], ap_pass[65];
+    uint8_t ap_channel;
+    char sta_ssid[33], sta_pass[65];
+    char pin[13];
+    char r_ip[40], r_user[33], r_pass[65];
+    char r_login_path[96], r_login_body[160];
+    char r_reboot_path[96], r_reboot_body[160];
+    char r_wifi_path[96], r_wifi_body[160];
+} settings_t;
+
+typedef struct { uint8_t mac[6]; char name[32]; } named_t;
+
+extern settings_t cfg;
+extern named_t named[MAX_NAMED];
+extern int named_count;
+extern bool nvs_ok;
+
+void config_init(void);
+void config_save(void);
+void named_save(void);
+const char *named_find(const uint8_t *mac);
+const char *auth_unlock(const char *pin);     /* token, or NULL */
+bool auth_ok(httpd_req_t *req);
+bool boot_menu_select(void);
+
+/* ---- storage (storage.c) ---- */
+typedef struct { bool mounted; uint8_t pdrv; uint64_t total, free; } volume_t;
+extern volume_t vol_usb, vol_sd;
+void storage_init(void);
+void storage_refresh(void);
+bool storage_resolve(const char *vpath, char *out, size_t len);   /* "/sd/a" -> "0:/a" */
+
+/* ---- network (net.c) ---- */
+void net_init(void);
+void net_scan_request(void);
+cJSON *net_scan_json(void);
+cJSON *net_devices_json(uint32_t viewer_ip);
+void net_note_client(uint32_t ip, const char *user_agent);
+bool net_mac_for_ip(uint32_t ip, uint8_t *mac);
+void net_counts(int *clients, int *unknown);
+bool net_sta_ip(char *out, size_t len);
+void net_sta_connect(void);
+bool net_apply_channel(int channel);
+void net_apply_ap(void);
+
+/* ---- web (web.c, files.c, dav.c, router.c, tft.c) ---- */
+typedef esp_err_t (*job_fn)(httpd_req_t *req);
+void web_start(void);
+esp_err_t run_async(httpd_req_t *req, job_fn fn);
+uint32_t web_peer_ip(httpd_req_t *req);
+esp_err_t web_json(httpd_req_t *req, cJSON *root);          /* frees root */
+esp_err_t web_error(httpd_req_t *req, const char *status, const char *msg);
+void url_decode(char *s, bool plus_is_space);
+void url_encode(const char *in, char *out, size_t len);
+bool query_get(httpd_req_t *req, const char *key, char *out, size_t len);
+bool form_get(const char *body, const char *key, char *out, size_t len);
+void files_register(httpd_handle_t server);
+esp_err_t files_send(httpd_req_t *req, const char *vpath, bool download);
+esp_err_t files_receive(httpd_req_t *req, const char *vpath);
+FIL *fil_alloc(void);
+void dav_register(httpd_handle_t server);
+int router_action(bool wifi_toggle);                         /* HTTP status, or -1 */
+void tft_start(void);
