@@ -1,0 +1,12 @@
+# Name,     Type, SubType, Offset,   Size
+nvs,        data, nvs,     0x009000, 0x006000
+otadata,    data, ota,     0x010000, 0x002000
+phy_init,   data, phy,     0x012000, 0x001000
+launcher,   app,  factory, 0x020000, 0x100000
+retro-core, app,  ota_0,   0x120000, 0x110000
+prboom-go,  app,  ota_1,   0x230000, 0x0E0000
+gwenesis,   app,  ota_2,   0x310000, 0x100000
+fmsx,       app,  ota_3,   0x410000, 0x0B0000
+boot-menu,  app,  ota_4,   0x4C0000, 0x100000
+ext-app,    app,  ota_5,   0x5C0000, 0x180000
+ext-app2,   app,  ota_6,   0x740000, 0x200000
