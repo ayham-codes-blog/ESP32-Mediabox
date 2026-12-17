@@ -1,0 +1,25 @@
+name: Create Project Structure
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scaffold:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate folders and files
+        run: |
+          mkdir -p main
+          touch CMakeLists.txt partitions.csv sdkconfig.defaults
+          touch main/CMakeLists.txt main/idf_component.yml main/app.h
+          touch main/config.c main/dav.c main/files.c main/main.c
+          touch main/net.c main/router.c main/storage.c main/tft.c main/web.c
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add .
+          git commit -m "Scaffold ESP-IDF folder structure"
+          git push
+          
