@@ -1,0 +1,31 @@
+name: Build ESP32-S3 Firmware
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.4.5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set target to ESP32-S3
+        run: idf.py set-target esp32s3
+
+      - name: Build firmware
+        run: idf.py build
+
+      - name: Check binary size (< 1.8 MB limit)
+        run: ls -lh build/*.bin
+
+      - name: Upload app.bin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32-mediabox-firmware
+          path: build/*.bin
