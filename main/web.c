@@ -2,6 +2,8 @@
 #include "lwip/sockets.h"
 #include "esp_timer.h"
 #include "esp_system.h"
+#include <time.h>
+#include <sys/time.h>
 
 #define WORKERS  3
 #define BODY_MAX 2048
@@ -52,12 +54,21 @@ void url_encode(const char *in, char *out, size_t len)
     out[o] = 0;
 }
 
+/* The encoded value (%3A, %D8%A7 ...) is up to 3x longer than the text, so it is read into a
+ * bigger buffer first. Reading it straight into "out" cut MACs, SSIDs and passwords short. */
 bool form_get(const char *body, const char *key, char *out, size_t len)
 {
     out[0] = 0;
-    if (httpd_query_key_value(body, key, out, len) != ESP_OK) return false;
-    url_decode(out, true);
-    return true;
+    size_t cap = len * 3 + 1;
+    char *raw = malloc(cap);
+    if (!raw) return false;
+    bool ok = httpd_query_key_value(body, key, raw, cap) == ESP_OK;
+    if (ok) {
+        url_decode(raw, true);
+        ok = strlcpy(out, raw, len) < len;
+    }
+    free(raw);
+    return ok;
 }
 
 bool query_get(httpd_req_t *req, const char *key, char *out, size_t len)
@@ -147,6 +158,7 @@ static esp_err_t index_handler(httpd_req_t *req)
     httpd_req_get_hdr_value_str(req, "User-Agent", ua, sizeof(ua));
     net_note_client(web_peer_ip(req), ua);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
     return httpd_resp_sendstr(req, index_start);
 }
 
@@ -179,10 +191,19 @@ static esp_err_t status_handler(httpd_req_t *req)
     cJSON_AddNumberToObject(r, "unknown", unknown);
     cJSON_AddStringToObject(r, "staIp", ip);
     cJSON_AddStringToObject(r, "staSsid", cfg.sta_ssid);
-    cJSON_AddBoolToObject(r, "unlocked", auth_ok(req));
+    bool admin = auth_ok(req);
+    cJSON_AddBoolToObject(r, "unlocked", admin);
+    cJSON_AddBoolToObject(r, "guestUpload", cfg.guest_upload != 0);
+    cJSON_AddBoolToObject(r, "display", display_get());
+    if (admin) cJSON_AddBoolToObject(r, "defaultPin", strcmp(cfg.pin, "1234") == 0);
     cJSON_AddBoolToObject(r, "nvsOk", nvs_ok);
     cJSON_AddNumberToObject(r, "heap", heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     cJSON_AddNumberToObject(r, "psram", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    cJSON_AddNumberToObject(r, "heapMin", heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(r, "uptime", (double)(esp_timer_get_time() / 1000000));
+    cJSON_AddNumberToObject(r, "time", (double)time(NULL));
+    cJSON_AddStringToObject(r, "build", __DATE__ " " __TIME__);
+    net_sta_status(r);
     return web_json(req, r);
 }
 
@@ -209,7 +230,7 @@ static bool parse_mac(const char *s, uint8_t *m)
     return true;
 }
 
-/* op=name (mac,name) | relink (mac = old, to = new) | forget (mac) */
+/* op=name (mac,name) | relink (mac = old, to = new) | forget (mac) | kick (mac) | block (mac,name) | unblock (mac) */
 static void device_op(const char *body, httpd_req_t *req)
 {
     char op[10], mac_s[20], to_s[20], name[32];
@@ -220,7 +241,43 @@ static void device_op(const char *body, httpd_req_t *req)
     int i = 0;
     while (i < named_count && memcmp(named[i].mac, mac, 6) != 0) i++;
 
+    if (strcmp(op, "kick") == 0) {
+        net_kick(mac);
+        httpd_resp_sendstr(req, "Disconnected. It may rejoin by itself.");
+        return;
+    } else if (strcmp(op, "block") == 0) {
+        if (!blocked_has(mac)) {
+            if (blocked_count >= MAX_BLOCKED) { web_error(req, "409 Conflict", "Block list is full: unblock one first"); return; }
+            memcpy(blocked[blocked_count].mac, mac, 6);
+            blocked[blocked_count].label[0] = 0;
+            if (!form_get(body, "name", blocked[blocked_count].label, sizeof(blocked[0].label)) && i < named_count) {
+                strlcpy(blocked[blocked_count].label, named[i].name, sizeof(blocked[0].label));
+            }
+            blocked_count++;
+            blocked_save();
+        }
+        net_kick(mac);
+        httpd_resp_sendstr(req, "Blocked");
+        return;
+    } else if (strcmp(op, "unblock") == 0) {
+        for (int k = 0; k < blocked_count; k++) {
+            if (memcmp(blocked[k].mac, mac, 6) != 0) continue;
+            memmove(&blocked[k], &blocked[k + 1], (blocked_count - k - 1) * sizeof(blocked_t));
+            blocked_count--;
+            blocked_save();
+            break;
+        }
+        httpd_resp_sendstr(req, "Unblocked");
+        return;
+    }
+
     if (strcmp(op, "name") == 0 && form_get(body, "name", name, sizeof(name)) && name[0]) {
+        for (int k = 0; k < named_count; k++) {
+            if (k != i && strcasecmp(named[k].name, name) == 0) {
+                web_error(req, "409 Conflict", "That name is already saved. Use Re-link MAC to move it to the new device.");
+                return;
+            }
+        }
         if (i == named_count) {
             if (named_count >= MAX_NAMED) { web_error(req, "409 Conflict", "20 saved devices: forget one first"); return; }
             memcpy(named[named_count++].mac, mac, 6);
@@ -228,6 +285,12 @@ static void device_op(const char *body, httpd_req_t *req)
         strlcpy(named[i].name, name, sizeof(named[i].name));
     } else if (strcmp(op, "relink") == 0 && i < named_count &&
                form_get(body, "to", to_s, sizeof(to_s)) && parse_mac(to_s, to)) {
+        for (int k = 0; k < named_count; k++) {
+            if (k != i && memcmp(named[k].mac, to, 6) == 0) {      /* the target already has its own name */
+                web_error(req, "409 Conflict", "That device is already saved under another name. Forget it first.");
+                return;
+            }
+        }
         memcpy(named[i].mac, to, 6);
     } else if (strcmp(op, "forget") == 0 && i < named_count) {
         memmove(&named[i], &named[i + 1], (named_count - i - 1) * sizeof(named_t));
@@ -240,7 +303,9 @@ static void device_op(const char *body, httpd_req_t *req)
     httpd_resp_sendstr(req, "OK");
 }
 
-/* POST /api/claim  name=...  : a device saves ITSELF (its own MAC only), no PIN needed */
+/* POST /api/claim  name=...  : a device saves ITSELF (its own MAC only), no PIN needed.
+ * Phones change their private MAC now and then. If the name is already saved under a MAC that is
+ * not connected, that saved entry moves to this device instead of creating a second one. */
 static esp_err_t claim_handler(httpd_req_t *req)
 {
     char *body = read_body(req);
@@ -256,13 +321,45 @@ static esp_err_t claim_handler(httpd_req_t *req)
     if (!net_mac_for_ip(web_peer_ip(req), mac)) {
         return web_error(req, "400 Bad Request", "Cannot identify this device. Is it on the hotspot?");
     }
-    if (named_find(mac)) return web_error(req, "409 Conflict", "Already saved. Use Rename (needs PIN)");
+    const char *cur = named_find(mac);
+    if (cur) return web_error(req, "409 Conflict", "This device is already saved. Use Rename (needs PIN)");
+    for (int i = 0; i < named_count; i++) {
+        if (strcasecmp(named[i].name, p) != 0) continue;
+        if (net_mac_online(named[i].mac)) {
+            return web_error(req, "409 Conflict", "A connected device already uses that name");
+        }
+        memcpy(named[i].mac, mac, 6);                      /* same person, new MAC */
+        named_save();
+        return httpd_resp_sendstr(req, "Updated: that name now follows this device");
+    }
     if (named_count >= MAX_NAMED) return web_error(req, "409 Conflict", "20 saved devices: forget one first");
     memcpy(named[named_count].mac, mac, 6);
     strlcpy(named[named_count].name, p, sizeof(named[named_count].name));
     named_count++;
     named_save();
     return httpd_resp_sendstr(req, "Saved");
+}
+
+/* POST /api/clock  t=<unix seconds>&off=<minutes west of UTC> : phones set the time, so files get real dates */
+static esp_err_t clock_handler(httpd_req_t *req)
+{
+    char *body = read_body(req);
+    char t[16] = "", off[8] = "";
+    bool got = body && form_get(body, "t", t, sizeof(t));
+    if (got) form_get(body, "off", off, sizeof(off));
+    free(body);
+    if (!got) return web_error(req, "400 Bad Request", "Bad request");
+    time_t want = (time_t)strtoll(t, NULL, 10), now = time(NULL);
+    int o = atoi(off), a = abs(o);
+    char tz[24];
+    snprintf(tz, sizeof(tz), "UTC%c%d:%02d", o > 0 ? '+' : '-', a / 60, a % 60);
+    setenv("TZ", tz, 1);
+    tzset();
+    if (want > 1700000000 && (now < 1700000000 || llabs((long long)(want - now)) > 120)) {
+        struct timeval tv = { .tv_sec = want, .tv_usec = 0 };
+        settimeofday(&tv, NULL);
+    }
+    return httpd_resp_sendstr(req, "OK");
 }
 
 static const struct { const char *key; char *dst; size_t len; bool secret; } fields[] = {
@@ -316,17 +413,28 @@ static esp_err_t admin_job(httpd_req_t *req)
     } else if (strcmp(what, "settings") == 0) {
         settings_set(body, req);
     } else if (strcmp(what, "connect") == 0) {
-        form_get(body, "ssid", ssid, sizeof(ssid));
-        form_get(body, "pass", pass, sizeof(pass));
+        bool got_ssid = form_get(body, "ssid", ssid, sizeof(ssid));
+        bool got_pass = form_get(body, "pass", pass, sizeof(pass));
+        if (!got_ssid || !got_pass) {                      /* too long: never mistake it for "forget" */
+            web_error(req, "400 Bad Request", "Network name (32 bytes) or password (63) is too long");
+            free(body);
+            return ESP_OK;
+        }
+        if (ssid[0] && pass[0] && (strlen(pass) < 8 || strlen(pass) > 63)) {
+            web_error(req, "400 Bad Request", "A Wi-Fi password is 8 to 63 characters");
+            free(body);
+            return ESP_OK;
+        }
         strlcpy(cfg.sta_ssid, ssid, sizeof(cfg.sta_ssid));
         strlcpy(cfg.sta_pass, pass, sizeof(cfg.sta_pass));
         config_save();
-        httpd_resp_sendstr(req, ssid[0] ? "Connecting. The hotspot may drop for a moment." : "Forgotten");
+        httpd_resp_sendstr(req, ssid[0] ? "Connecting. If the hotspot drops, rejoin it: the result shows in the Wi-Fi tab." : "Forgotten");
         vTaskDelay(pdMS_TO_TICKS(500));
         net_sta_connect();
     } else if (strcmp(what, "channel") == 0) {
+        char ipb[16];
         form_get(body, "ch", num, sizeof(num));
-        if (cfg.sta_ssid[0]) {
+        if (net_sta_ip(ipb, sizeof(ipb))) {
             web_error(req, "409 Conflict", "Disconnect from the home router first: the channel follows it");
         } else {
             httpd_resp_sendstr(req, "Channel changed. Reconnect if the hotspot drops.");
@@ -339,6 +447,15 @@ static esp_err_t admin_job(httpd_req_t *req)
         if (code < 0) snprintf(msg, sizeof(msg), "Not sent: check router connection and action path");
         else snprintf(msg, sizeof(msg), "Router answered HTTP %d. Check that it really acted.", code);
         httpd_resp_sendstr(req, msg);
+    } else if (strcmp(what, "guestup") == 0) {
+        form_get(body, "on", num, sizeof(num));
+        cfg.guest_upload = num[0] == '1';
+        config_save();
+        httpd_resp_sendstr(req, cfg.guest_upload ? "Guests can now upload new files" : "Guest uploads are off");
+    } else if (strcmp(what, "display") == 0) {
+        form_get(body, "on", num, sizeof(num));
+        display_set(num[0] == '1');
+        httpd_resp_sendstr(req, display_get() ? "Screen on" : "Screen off");
     } else if (strcmp(what, "bootmenu") == 0) {
         if (boot_menu_select()) {
             httpd_resp_sendstr(req, "Restarting into the Boot Menu");
@@ -411,7 +528,7 @@ static cJSON *progress_load(const char *path, FIL *f)
     cJSON *j = NULL;
     if (f_open(f, path, FA_READ) == FR_OK) {
         size_t n = f_size(f);
-        char *s = n < 32768 ? calloc(1, n + 1) : NULL;
+        char *s = n < 131072 ? heap_caps_calloc(1, n + 1, MALLOC_CAP_SPIRAM) : NULL;
         UINT got = 0;
         if (s && f_read(f, s, n, &got) == FR_OK) j = cJSON_Parse(s);
         free(s);
@@ -420,11 +537,19 @@ static cJSON *progress_load(const char *path, FIL *f)
     return j ? j : cJSON_CreateObject();
 }
 
-/* GET ?drive=sd  |  POST drive=sd&p=/sd/a.mp4&t=12&w=0 */
+/* GET ?drive=sd  |  POST drive=sd&p=/sd/a.mp4&t=12&w=0
+ * The admin's resume points are stored under the plain path. Each guest device keeps its own under
+ * "@<mac>@<path>", so two people never overwrite each other's place, and a guest is only ever told
+ * about files that are shown to guests. */
 static esp_err_t progress_handler(httpd_req_t *req)
 {
-    char drive[8] = "", vpath[16], path[32], key[PATH_LEN], t[12], w[4];
+    char drive[8] = "", vpath[16], path[32], key[PATH_LEN], skey[PATH_LEN + 16], t[12], w[4], who[16] = "@0@";
     char *body = NULL;
+    bool admin = auth_ok_q(req);
+    uint8_t mac[6];
+    if (!admin && net_mac_for_ip(web_peer_ip(req), mac)) {
+        snprintf(who, sizeof(who), "@%02x%02x%02x%02x%02x%02x@", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
     if (req->method == HTTP_POST) {
         body = read_body(req);
         if (!body) return web_error(req, "400 Bad Request", "Bad request");
@@ -444,15 +569,17 @@ static esp_err_t progress_handler(httpd_req_t *req)
 
     xSemaphoreTake(progress_lock, portMAX_DELAY);
     cJSON *j = progress_load(path, f);
-    if (body && form_get(body, "p", key, sizeof(key)) && key[0]) {
+    if (body && form_get(body, "p", key, sizeof(key)) && path_clean(key) &&
+        (admin || share_state(key) == SH_SHARED)) {
+        snprintf(skey, sizeof(skey), "%s%s", admin ? "" : who, key);
         form_get(body, "t", t, sizeof(t));
         form_get(body, "w", w, sizeof(w));
         cJSON *entry = cJSON_CreateArray();
         cJSON_AddItemToArray(entry, cJSON_CreateNumber(atoi(t)));
         cJSON_AddItemToArray(entry, cJSON_CreateNumber(atoi(w)));
-        cJSON_DeleteItemFromObjectCaseSensitive(j, key);
-        cJSON_AddItemToObject(j, key, entry);
-        while (cJSON_GetArraySize(j) > 200) cJSON_DeleteItemFromArray(j, 0);
+        cJSON_DeleteItemFromObjectCaseSensitive(j, skey);
+        cJSON_AddItemToObject(j, skey, entry);
+        while (cJSON_GetArraySize(j) > 300) cJSON_DeleteItemFromArray(j, 0);
         char *s = cJSON_PrintUnformatted(j);
         UINT wrote;
         if (s && f_open(f, path, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
@@ -464,7 +591,21 @@ static esp_err_t progress_handler(httpd_req_t *req)
     xSemaphoreGive(progress_lock);
     free(f);
     free(body);
-    return web_json(req, j);
+
+    cJSON *out = cJSON_CreateObject();
+    size_t wl = admin ? 0 : strlen(who);
+    for (cJSON *it = j->child; it; it = it->next) {
+        const char *k = it->string;
+        if (!k) continue;
+        if (admin) {
+            if (k[0] != '/') continue;                         /* skip the guests' entries */
+        } else if (strncmp(k, who, wl) != 0 || k[wl] != '/' || share_state(k + wl) != SH_SHARED) {
+            continue;
+        }
+        cJSON_AddItemToObject(out, k + wl, cJSON_Duplicate(it, true));
+    }
+    cJSON_Delete(j);
+    return web_json(req, out);
 }
 
 void web_start(void)
@@ -493,6 +634,7 @@ void web_start(void)
         { .uri = "/api/unlock", .method = HTTP_POST, .handler = unlock_handler },
         { .uri = "/api/devices", .method = HTTP_GET, .handler = devices_handler },
         { .uri = "/api/claim", .method = HTTP_POST, .handler = claim_handler },
+        { .uri = "/api/clock", .method = HTTP_POST, .handler = clock_handler },
         { .uri = "/api/settings", .method = HTTP_GET, .handler = settings_get },
         { .uri = "/api/admin", .method = HTTP_POST, .handler = admin_handler },
         { .uri = "/api/scan", .method = HTTP_GET, .handler = scan_handler },
@@ -504,5 +646,6 @@ void web_start(void)
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(server, &uris[i]);
     files_register(server);
     dav_register(server);
+    hw_start();                                           /* BOOT button + screen switch (hw.c) */
     httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, redirect_404);
 }

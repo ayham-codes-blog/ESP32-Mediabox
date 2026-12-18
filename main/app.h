@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 
 #define PATH_LEN   512
 #define MAX_NAMED  20
+#define MAX_BLOCKED 20
 #define AP_IP      "192.168.4.1"
 
 /* ---- settings (config.c) ---- */
@@ -30,21 +32,31 @@ typedef struct {
     char r_login_path[96], r_login_body[160];
     char r_reboot_path[96], r_reboot_body[160];
     char r_wifi_path[96], r_wifi_body[160];
+    /* added in version 2: new fields always go at the END so older saves still load */
+    uint8_t guest_upload;      /* 1 = guests may add new files to folders shown to them */
+    uint8_t display_on;        /* screen backlight, remembered across restarts */
+    uint8_t spare[2];
 } settings_t;
 
 typedef struct { uint8_t mac[6]; char name[32]; } named_t;
+typedef struct { uint8_t mac[6]; char label[24]; } blocked_t;
 
 extern settings_t cfg;
 extern named_t named[MAX_NAMED];
 extern int named_count;
+extern blocked_t blocked[MAX_BLOCKED];
+extern int blocked_count;
 extern bool nvs_ok;
 
 void config_init(void);
 void config_save(void);
 void named_save(void);
+void blocked_save(void);
+bool blocked_has(const uint8_t *mac);
 const char *named_find(const uint8_t *mac);
 const char *auth_unlock(const char *pin);     /* token, or NULL */
 bool auth_ok(httpd_req_t *req);
+bool auth_ok_q(httpd_req_t *req);             /* like auth_ok, but also accepts ?t=<token> (media tags cannot send headers) */
 bool boot_menu_select(void);
 
 /* ---- storage (storage.c) ---- */
@@ -53,6 +65,21 @@ extern volume_t vol_usb, vol_sd;
 void storage_init(void);
 void storage_refresh(void);
 bool storage_resolve(const char *vpath, char *out, size_t len);   /* "/sd/a" -> "0:/a" */
+
+/* ---- guest access control (files.c) ----
+ * Admin sees everything. A guest sees only what the admin has shown (a folder shows everything in it
+ * unless a deeper rule hides it). Guests can read, play and download, never change or delete. */
+typedef enum { SH_HIDDEN = 0, SH_PASS = 1, SH_SHARED = 2 } share_t;   /* PASS = hidden, but something inside is shown */
+bool path_clean(char *vpath);                  /* normalise "/sd/a//b/" in place; false if unsafe ("..", odd characters) */
+share_t share_state(const char *vpath);        /* what a guest gets for this path */
+bool share_set(const char *vpath, bool visible);
+void share_forget(const char *vpath);          /* after delete */
+void share_moved(const char *from, const char *to);   /* after rename */
+
+/* ---- hardware extras (hw.c) ---- */
+void hw_start(void);                           /* BOOT button: tap = screen on/off, hold = Boot Menu */
+void display_set(bool on);                     /* remembered across restarts */
+bool display_get(void);
 
 /* ---- network (net.c) ---- */
 void net_init(void);
@@ -66,6 +93,9 @@ bool net_sta_ip(char *out, size_t len);
 void net_sta_connect(void);
 bool net_apply_channel(int channel);
 void net_apply_ap(void);
+void net_sta_status(cJSON *root);                          /* staState, staWhy, staRssi, staChannel, apChannel */
+void net_kick(const uint8_t *mac);                         /* disconnect one hotspot client */
+bool net_mac_online(const uint8_t *mac);
 
 /* ---- web (web.c, files.c, dav.c, router.c, tft.c) ---- */
 typedef esp_err_t (*job_fn)(httpd_req_t *req);
@@ -85,4 +115,5 @@ FIL *fil_alloc(void);
 void dav_register(httpd_handle_t server);
 int router_action(bool wifi_toggle);                         /* HTTP status, or -1 */
 void tft_start(void);
+void tft_power(bool on);                                     /* screen backlight on/off (tft.c) */
 void pad_start(void);                                        /* PS1 pad: Select+Start+L1+R1 = Boot Menu */

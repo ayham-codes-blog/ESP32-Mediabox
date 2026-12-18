@@ -5,12 +5,15 @@
 #include "esp_timer.h"
 #include "mbedtls/base64.h"
 
-#define CFG_VERSION 1
-#define SESSIONS    4
+#define CFG_VERSION 2
+#define CFG_V1_SIZE offsetof(settings_t, guest_upload)   /* an old save ends right here */
+#define SESSIONS    8
 
 settings_t cfg;
 named_t named[MAX_NAMED];
 int named_count;
+blocked_t blocked[MAX_BLOCKED];
+int blocked_count;
 bool nvs_ok;
 
 static char tokens[SESSIONS][33];
@@ -36,13 +39,19 @@ void config_init(void)
     nvs_handle_t h;
     if (!nvs_ok || nvs_open("mediabox", NVS_READONLY, &h) != ESP_OK) return;
 
-    settings_t tmp;
+    /* Start from the defaults: a version 1 save is shorter, so the new fields simply keep their defaults
+     * and nobody loses their Wi-Fi, router or PIN settings when updating the firmware. */
+    settings_t tmp = cfg;
     size_t len = sizeof(tmp);
-    if (nvs_get_blob(h, "cfg", &tmp, &len) == ESP_OK && len == sizeof(tmp) && tmp.version == CFG_VERSION) {
+    if (nvs_get_blob(h, "cfg", &tmp, &len) == ESP_OK && len >= CFG_V1_SIZE &&
+        tmp.version >= 1 && tmp.version <= CFG_VERSION) {
+        tmp.version = CFG_VERSION;
         cfg = tmp;
     }
     len = sizeof(named);
     if (nvs_get_blob(h, "named", named, &len) == ESP_OK) named_count = len / sizeof(named_t);
+    len = sizeof(blocked);
+    if (nvs_get_blob(h, "blocked", blocked, &len) == ESP_OK) blocked_count = len / sizeof(blocked_t);
     nvs_close(h);
 }
 
@@ -58,6 +67,15 @@ static void blob_save(const char *key, const void *data, size_t len)
 
 void config_save(void) { blob_save("cfg", &cfg, sizeof(cfg)); }
 void named_save(void)  { blob_save("named", named, named_count * sizeof(named_t)); }
+void blocked_save(void) { blob_save("blocked", blocked, blocked_count * sizeof(blocked_t)); }
+
+bool blocked_has(const uint8_t *mac)
+{
+    for (int i = 0; i < blocked_count; i++) {
+        if (memcmp(blocked[i].mac, mac, 6) == 0) return true;
+    }
+    return false;
+}
 
 const char *named_find(const uint8_t *mac)
 {
@@ -106,6 +124,19 @@ bool auth_ok(httpd_req_t *req)
             char *colon = strchr((char *)plain, ':');
             if (colon) return pin_check(colon + 1);
         }
+    }
+    return false;
+}
+
+/* The page puts the token in the URL for <video>/<audio>/download links, which cannot send headers */
+bool auth_ok_q(httpd_req_t *req)
+{
+    char q[160], t[40];
+    if (auth_ok(req)) return true;
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) return false;
+    if (httpd_query_key_value(q, "t", t, sizeof(t)) != ESP_OK || strlen(t) != 32) return false;
+    for (int i = 0; i < SESSIONS; i++) {
+        if (strcmp(tokens[i], t) == 0) return true;
     }
     return false;
 }

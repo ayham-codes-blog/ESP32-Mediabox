@@ -3,6 +3,8 @@
  * - Every text row is drawn as one full-width 320x23 band in a single window write,
  *   so the whole screen is covered without ever clearing it (no black flash, no gaps).
  * - The backlight stays off until the first complete frame is in the panel's memory.
+ * - The screen can be switched off (BOOT button tap or the web page): backlight off and no drawing at all
+ *   while it is off. Switching it on redraws the panel from scratch first, so it never shows white.
  * - The panel is re-initialised (no reset pulse, nothing visible) every 10 s and every
  *   second for 3 s after the number of connected clients changes, so a power dip while
  *   a phone joins the hotspot can no longer leave the screen solid white.
@@ -36,6 +38,9 @@ static spi_device_handle_t spi;
 static uint16_t *band_buf;              /* W * BAND_H pixels in internal DMA RAM */
 static char want[ROWS][COLS + 1], have[ROWS][COLS + 1];
 static uint16_t want_col[ROWS], have_col[ROWS];
+static volatile bool screen_on;         /* what the user asked for */
+static volatile bool lit;               /* backlight really on */
+static volatile bool ready;             /* backlight PWM is configured */
 
 static const uint8_t font5x7[][5] = {
     {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},
@@ -169,6 +174,17 @@ static void backlight(uint32_t duty)
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
 
+/* Called from hw.c (BOOT tap) and the web page. Off is immediate; on is done by tft_task, which redraws
+ * the panel before it lights the backlight. */
+void tft_power(bool on)
+{
+    screen_on = on;
+    if (!on && ready) {
+        backlight(0);
+        lit = false;
+    }
+}
+
 /* Full panel configuration (standard ILI9341 power, timing and gamma setup).
  * Safe to repeat while the screen is on: it is how the panel recovers after a power dip. */
 static void panel_setup(void)
@@ -225,6 +241,7 @@ static void init(void)
         .channel = LEDC_CHANNEL_0, .timer_sel = LEDC_TIMER_0, .duty = 0      /* dark until the first frame */
     };
     ledc_channel_config(&ch);
+    ready = true;
 
     spi_bus_config_t bus = {
         .mosi_io_num = PIN_MOSI, .miso_io_num = -1, .sclk_io_num = PIN_SCLK,
@@ -263,17 +280,34 @@ static void build_frame(int clients, int unknown)
 
 static void tft_task(void *arg)
 {
-    int clients, unknown, last_clients = -1, tick = 0, fast_heals = 0;
+    int clients, unknown, last_clients = -1, tick = 0, fast_heals = 0, sub = 0;
 
     init();
+    screen_on = cfg.display_on != 0;      /* saved choice; the screen starts off until you switch it on */
     net_counts(&clients, &unknown);
     build_frame(clients, unknown);
     panel_setup();
     vTaskDelay(pdMS_TO_TICKS(50));
-    backlight(160);
+    if (screen_on) { backlight(160); lit = true; }
 
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(250));
+        if (!screen_on) {                 /* off: no drawing, no SPI traffic, nothing to glitch */
+            if (lit) { backlight(0); lit = false; }
+            continue;
+        }
+        if (!lit) {                       /* just switched on: fresh picture first, then the light */
+            net_counts(&clients, &unknown);
+            build_frame(clients, unknown);
+            panel_setup();
+            vTaskDelay(pdMS_TO_TICKS(50));
+            backlight(160);
+            lit = true;
+            last_clients = clients;
+            continue;
+        }
+        if (++sub < 4) continue;          /* the normal update runs once a second */
+        sub = 0;
         tick++;
         net_counts(&clients, &unknown);
         build_frame(clients, unknown);
