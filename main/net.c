@@ -19,13 +19,40 @@ static TaskHandle_t scan_task_handle;
 static struct { uint8_t mac[6]; char hint[48]; } hints[16];
 static int next_hint;
 
+static uint8_t *scan_miss;                      /* scans in a row that did not see aps[i] */
+static volatile int sta_reason;                 /* why the last upstream attempt ended */
+static int fail_count;
+static int64_t next_try_us;
+static struct { uint8_t mac[6]; uint16_t aid; } aid_tab[16];   /* hotspot clients: MAC -> association id, for kicking */
+
 static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *e = data;
         sta_connected = sta_connecting = false;
+        if (e->reason != WIFI_REASON_ASSOC_LEAVE) {     /* our own disconnect is not a failure */
+            sta_reason = e->reason;
+            fail_count++;
+        }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         sta_connected = true;
         sta_connecting = false;
+        sta_reason = 0;
+        fail_count = 0;
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
+        const wifi_event_ap_staconnected_t *e = data;   /* a blocked device is thrown out again */
+        int slot = -1;
+        for (int i = 0; i < 16; i++) {
+            if (aid_tab[i].aid && memcmp(aid_tab[i].mac, e->mac, 6) == 0) { slot = i; break; }
+            if (!aid_tab[i].aid && slot < 0) slot = i;
+        }
+        if (slot >= 0) { memcpy(aid_tab[slot].mac, e->mac, 6); aid_tab[slot].aid = e->aid; }
+        if (blocked_has(e->mac) && e->aid) esp_wifi_deauth_sta(e->aid);
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STADISCONNECTED) {
+        const wifi_event_ap_stadisconnected_t *e = data;
+        for (int i = 0; i < 16; i++) {
+            if (aid_tab[i].aid && memcmp(aid_tab[i].mac, e->mac, 6) == 0) aid_tab[i].aid = 0;
+        }
     }
 }
 
@@ -49,13 +76,66 @@ void net_sta_connect(void)
 {
     esp_wifi_disconnect();
     sta_connected = sta_connecting = false;
+    sta_reason = 0;
+    fail_count = 0;
+    next_try_us = esp_timer_get_time() + 20LL * 1000000;   /* first automatic retry waits 20 s */
     if (!cfg.sta_ssid[0]) return;
     wifi_config_t w = { 0 };
     memcpy(w.sta.ssid, cfg.sta_ssid, strnlen(cfg.sta_ssid, 32));
     memcpy(w.sta.password, cfg.sta_pass, strnlen(cfg.sta_pass, 64));
     w.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    w.sta.threshold.authmode = cfg.sta_pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
+    w.sta.pmf_cfg.capable = true;                       /* WPA3 and WPA2/WPA3 routers need this */
+    w.sta.pmf_cfg.required = false;
+    w.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
     esp_wifi_set_config(WIFI_IF_STA, &w);
     sta_connecting = esp_wifi_connect() == ESP_OK;
+}
+
+static void reason_text(int r, char *out, size_t n)
+{
+    switch (r) {
+    case 0:   snprintf(out, n, "Not connected yet."); break;
+    case 201: snprintf(out, n, "Network not found. Check the name, and that it is a 2.4 GHz network in range."); break;
+    case 202: case 203: case 204: case 205: case 14: case 15:
+              snprintf(out, n, "Wrong password, or the router refused the connection."); break;
+    case 200: snprintf(out, n, "Signal lost."); break;
+    default:  snprintf(out, n, "Disconnected (code %d).", r); break;
+    }
+}
+
+void net_sta_status(cJSON *root)
+{
+    const char *state = !cfg.sta_ssid[0] ? "off" : sta_connected ? "connected" : sta_connecting ? "connecting" : "failed";
+    char why[96] = "";
+    wifi_ap_record_t ap;
+    uint8_t primary = 0;
+    wifi_second_chan_t second;
+    if (strcmp(state, "failed") == 0) reason_text(sta_reason, why, sizeof(why));
+    cJSON_AddStringToObject(root, "staState", state);
+    cJSON_AddStringToObject(root, "staWhy", why);
+    if (sta_connected && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        cJSON_AddNumberToObject(root, "staRssi", ap.rssi);
+        cJSON_AddNumberToObject(root, "staChannel", ap.primary);
+    }
+    if (esp_wifi_get_channel(&primary, &second) == ESP_OK) cJSON_AddNumberToObject(root, "apChannel", primary);
+}
+
+void net_kick(const uint8_t *mac)
+{
+    for (int i = 0; i < 16; i++) {                      /* never call deauth with aid 0: that kicks everyone */
+        if (aid_tab[i].aid && memcmp(aid_tab[i].mac, mac, 6) == 0) esp_wifi_deauth_sta(aid_tab[i].aid);
+    }
+}
+
+bool net_mac_online(const uint8_t *mac)
+{
+    wifi_sta_list_t stas;
+    if (esp_wifi_ap_get_sta_list(&stas) != ESP_OK) return false;
+    for (int i = 0; i < stas.num; i++) {
+        if (memcmp(stas.sta[i].mac, mac, 6) == 0) return true;
+    }
+    return false;
 }
 
 bool net_apply_channel(int channel)
@@ -91,9 +171,26 @@ static void scan_task(void *arg)
         if (!tmp || sta_connecting || esp_wifi_scan_start(&sc, true) != ESP_OK) continue;
         uint16_t n = MAX_APS;
         if (esp_wifi_scan_get_ap_records(&n, tmp) != ESP_OK) continue;
+        /* Merge into the list: a network one scan misses stays for 3 scans, so rows and pins do not flicker */
         xSemaphoreTake(scan_lock, portMAX_DELAY);
-        memcpy(aps, tmp, n * sizeof(*tmp));
-        ap_count = n;
+        for (int i = 0; i < ap_count; i++) scan_miss[i]++;
+        for (int j = 0; j < n; j++) {
+            int k = 0;
+            while (k < ap_count && memcmp(aps[k].bssid, tmp[j].bssid, 6) != 0) k++;
+            if (k == ap_count) {
+                if (ap_count >= MAX_APS) continue;
+                ap_count++;
+            }
+            aps[k] = tmp[j];
+            scan_miss[k] = 0;
+        }
+        int w = 0;
+        for (int i = 0; i < ap_count; i++) {
+            if (scan_miss[i] >= 3) continue;
+            if (w != i) { aps[w] = aps[i]; scan_miss[w] = scan_miss[i]; }
+            w++;
+        }
+        ap_count = w;
         xSemaphoreGive(scan_lock);
     }
 }
@@ -134,6 +231,7 @@ cJSON *net_scan_json(void)
         cJSON_AddNumberToObject(o, "rssi", a->rssi);
         cJSON_AddStringToObject(o, "sec", auth_name(a->authmode));
         cJSON_AddNumberToObject(o, "co", a->primary <= 13 ? per_channel[a->primary] - 1 : 0);
+        cJSON_AddNumberToObject(o, "miss", scan_miss[i]);
         cJSON_AddItemToArray(list, o);
     }
     /* Score the non-overlapping channels: nearer and stronger networks cost more */
@@ -242,9 +340,21 @@ cJSON *net_devices_json(uint32_t viewer_ip)
     cJSON *saved = cJSON_AddArrayToObject(root, "saved");
     for (int i = 0; i < named_count; i++) {
         cJSON *o = cJSON_CreateObject();
+        bool online = false;
+        for (int k = 0; k < n; k++) {
+            if (memcmp(pairs[k].mac, named[i].mac, 6) == 0) online = true;
+        }
         add_mac(o, named[i].mac);
         cJSON_AddStringToObject(o, "name", named[i].name);
+        cJSON_AddBoolToObject(o, "online", online);
         cJSON_AddItemToArray(saved, o);
+    }
+    cJSON *blk = cJSON_AddArrayToObject(root, "blocked");
+    for (int i = 0; i < blocked_count; i++) {
+        cJSON *o = cJSON_CreateObject();
+        add_mac(o, blocked[i].mac);
+        cJSON_AddStringToObject(o, "label", blocked[i].label);
+        cJSON_AddItemToArray(blk, o);
     }
     return root;
 }
@@ -283,23 +393,32 @@ static void dns_task(void *arg)
     }
 }
 
+/* Retry the upstream router with a growing pause: every try scans all channels and briefly
+ * interrupts the hotspot, so people on the hotspot are not disturbed more than needed. */
 static void reconnect_tick(void *arg)
 {
-    if (cfg.sta_ssid[0] && !sta_connected && !sta_connecting) {
-        sta_connecting = esp_wifi_connect() == ESP_OK;
-    }
+    if (!cfg.sta_ssid[0] || sta_connected || sta_connecting) return;
+    int64_t now = esp_timer_get_time();
+    if (now < next_try_us) return;
+    int clients, unknown, wait = 20 << (fail_count > 4 ? 4 : fail_count);
+    net_counts(&clients, &unknown);
+    if (clients > 0 && wait < 120) wait = 120;
+    next_try_us = now + (int64_t)wait * 1000000;
+    sta_connecting = esp_wifi_connect() == ESP_OK;
 }
 
 void net_init(void)
 {
     aps = heap_caps_calloc(MAX_APS, sizeof(*aps), MALLOC_CAP_SPIRAM);
-    assert(aps);
+    scan_miss = heap_caps_calloc(MAX_APS, 1, MALLOC_CAP_SPIRAM);
+    assert(aps && scan_miss);
     scan_lock = xSemaphoreCreateMutex();
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     ap_netif = esp_netif_create_default_wifi_ap();
     sta_netif = esp_netif_create_default_wifi_sta();
+    esp_netif_set_hostname(sta_netif, "mediabox");
 
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     init.nvs_enable = 0;                          /* leave shared NVS alone */
@@ -330,5 +449,5 @@ void net_init(void)
     const esp_timer_create_args_t t = { .callback = reconnect_tick, .name = "sta" };
     esp_timer_handle_t timer;
     ESP_ERROR_CHECK(esp_timer_create(&t, &timer));
-    esp_timer_start_periodic(timer, 30LL * 1000000);
+    esp_timer_start_periodic(timer, 5LL * 1000000);
 }
