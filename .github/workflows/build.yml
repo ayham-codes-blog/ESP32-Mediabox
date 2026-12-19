@@ -20,6 +20,7 @@ jobs:
           . /opt/esp/idf/export.sh
           idf.py set-target esp32s3
           idf.py build
+          cp build/partition_table/partition-table.bin build/partitions.bin
           ls -lh build/*.bin
           SIZE=$(stat -c%s build/mediabox.bin)
           echo "mediabox.bin = $SIZE bytes (slot 1245184, free $((1245184 - SIZE)))"
