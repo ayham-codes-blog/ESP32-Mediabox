@@ -10,3 +10,5 @@ fmsx,         app,  ota_4,   0x430000, 0xB0000,
 boot-menu,    app,  ota_5,   0x4E0000, 0xC0000,
 usb-hid,      app,  ota_6,   0x5A0000, 0xB0000,
 mediabox,     app,  ota_7,   0x650000, 0x130000,
+# Private settings storage for NEW projects only (see NEW_PROJECT_CHECKLIST.md). Existing apps keep using "nvs".
+nvs_apps,     data, nvs,     0xFF0000, 0x10000,
