@@ -13,7 +13,9 @@ bool boot_menu_select(void)
 void app_main(void)
 {
     /* After a crash, fall back to the boot menu instead of boot-looping */
+    log_start();
     esp_reset_reason_t why = esp_reset_reason();
+    ESP_LOGW("boot", "MediaBox start, reset reason %d", (int)why);
     if (why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT) {
         if (boot_menu_select()) esp_restart();
     }
@@ -28,9 +30,9 @@ void app_main(void)
 
     config_init();
     net_init();
-    storage_init();
     web_start();
-    tft_start();
+    tft_start();     /* screen and web page come up first: a slow or stuck drive can no longer block them */
     hw_start();      /* BOOT button: tap = screen on/off, hold 2.5 s = Boot Menu */
     pad_start();
+    storage_init();  /* SD card and USB drive are set up in the background */
 }

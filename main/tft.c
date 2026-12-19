@@ -223,6 +223,19 @@ static void panel_setup(void)
     cmd(0x29);
 }
 
+/* Hard reset of the panel with the light off, so a corrupted panel is never seen. CS is tied to GND, so one
+ * noise glitch on SCLK can shift every following byte; only a reset puts the panel back in step. */
+static void hard_heal(void)
+{
+    backlight(0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    gpio_set_level(PIN_RST, 0); vTaskDelay(pdMS_TO_TICKS(20));
+    gpio_set_level(PIN_RST, 1); vTaskDelay(pdMS_TO_TICKS(150));
+    panel_setup();
+    vTaskDelay(pdMS_TO_TICKS(50));
+    if (screen_on) backlight(160);
+}
+
 static void init(void)
 {
     gpio_reset_pin(PIN_DC);
@@ -249,7 +262,7 @@ static void init(void)
     };
     ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO));
     spi_device_interface_config_t dev = {
-        .clock_speed_hz = 40 * 1000 * 1000, .mode = 0, .spics_io_num = -1, .queue_size = 1
+        .clock_speed_hz = 20 * 1000 * 1000, .mode = 0, .spics_io_num = -1, .queue_size = 1
     };
     ESP_ERROR_CHECK(spi_bus_add_device(SPI3_HOST, &dev, &spi));
 
@@ -275,12 +288,12 @@ static void build_frame(int clients, int unknown)
     set_volume(6, "USB", &vol_usb);
     set_volume(7, "SD ", &vol_sd);
     set_row(8, WHITE, "");
-    set_row(9, YELLOW, nvs_ok ? "" : "NVS error: not saving");
+    set_row(9, YELLOW, nvs_ok ? "" : "NVS: flash partitions.bin");
 }
 
 static void tft_task(void *arg)
 {
-    int clients, unknown, last_clients = -1, tick = 0, fast_heals = 0, sub = 0;
+    int clients, unknown, last_clients = -1, tick = 0, fast_heals = 0, sub = 0, heal_in = -1, hard_heals = 0;
 
     init();
     screen_on = cfg.display_on != 0;      /* saved choice; the screen starts off until you switch it on */
@@ -314,8 +327,13 @@ static void tft_task(void *arg)
         if (clients != last_clients) {
             last_clients = clients;
             fast_heals = 3;             /* a phone joined or left: re-initialise for the next 3 s */
+            hard_heals = 2;             /* and reset the panel with the light off, 2 s and 6 s later */
+            heal_in = 2;
         }
-        if (fast_heals > 0 || tick % 10 == 0) {
+        if (heal_in > 0 && --heal_in == 0) {
+            hard_heal();
+            heal_in = --hard_heals > 0 ? 4 : -1;
+        } else if (fast_heals > 0 || tick % 10 == 0) {
             if (fast_heals > 0) fast_heals--;
             panel_setup();              /* redraws everything, recovers a panel that lost its settings */
         } else {

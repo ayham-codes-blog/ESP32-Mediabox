@@ -646,6 +646,6 @@ void web_start(void)
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(server, &uris[i]);
     files_register(server);
     dav_register(server);
-    hw_start();                                           /* BOOT button + screen switch (hw.c) */
+    log_register(server);
     httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, redirect_404);
 }

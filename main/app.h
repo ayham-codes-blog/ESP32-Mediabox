@@ -76,6 +76,10 @@ bool share_set(const char *vpath, bool visible);
 void share_forget(const char *vpath);          /* after delete */
 void share_moved(const char *from, const char *to);   /* after rename */
 
+/* ---- log (log.c): last 8 KB of log output, read at http://192.168.4.1/log?pin=YOURPIN ---- */
+void log_start(void);
+void log_register(httpd_handle_t server);
+
 /* ---- hardware extras (hw.c) ---- */
 void hw_start(void);                           /* BOOT button: tap = screen on/off, hold = Boot Menu */
 void display_set(bool on);                     /* remembered across restarts */

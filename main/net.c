@@ -441,6 +441,9 @@ void net_init(void)
 
     ESP_ERROR_CHECK(esp_wifi_start());
     esp_wifi_set_ps(WIFI_PS_NONE);                /* best streaming throughput */
+    /* Lower peak radio current (about 11 dBm): the display no longer browns out when a phone joins.
+     * Units are 0.25 dBm; raise toward 78 (19.5 dBm) if the range is too short. */
+    esp_wifi_set_max_tx_power(44);
 
     xTaskCreate(scan_task, "scan", 4096, NULL, 3, &scan_task_handle);
     xTaskCreate(dns_task, "dns", 3072, NULL, 3, NULL);

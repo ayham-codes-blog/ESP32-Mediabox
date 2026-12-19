@@ -124,25 +124,38 @@ static void storage_task(void *arg)
     }
 }
 
-void storage_init(void)
+static void storage_setup(void *arg)
 {
     spi_bus_config_t bus = {
         .mosi_io_num = 11, .miso_io_num = 9, .sclk_io_num = 13,
         .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = 32 * 1024
     };
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO));
-    sd_mount();
+    esp_err_t err = spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO);
+    if (err == ESP_OK) sd_mount();
+    else ESP_LOGE(TAG, "SD bus: %s", esp_err_to_name(err));
 
     events = xQueueCreate(8, sizeof(msc_host_event_t));
     const usb_host_config_t host_cfg = { .skip_phy_setup = false, .intr_flags = ESP_INTR_FLAG_LEVEL1 };
-    ESP_ERROR_CHECK(usb_host_install(&host_cfg));
-    xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, NULL, 5, NULL, 1);
-    const msc_host_driver_config_t msc_cfg = {
-        .create_backround_task = true,         /* spelled this way in the driver */
-        .task_priority = 5, .stack_size = 4096, .core_id = 1, .callback = msc_event
-    };
-    ESP_ERROR_CHECK(msc_host_install(&msc_cfg));
+    err = usb_host_install(&host_cfg);
+    if (err == ESP_OK) {
+        xTaskCreatePinnedToCore(usb_lib_task, "usb_lib", 4096, NULL, 5, NULL, 1);
+        const msc_host_driver_config_t msc_cfg = {
+            .create_backround_task = true,         /* spelled this way in the driver */
+            .task_priority = 5, .stack_size = 4096, .core_id = 1, .callback = msc_event
+        };
+        err = msc_host_install(&msc_cfg);
+        if (err != ESP_OK) ESP_LOGE(TAG, "USB MSC: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGE(TAG, "USB host: %s", esp_err_to_name(err));
+    }
     xTaskCreatePinnedToCore(storage_task, "storage", 6144, NULL, 4, NULL, 1);
+    ESP_LOGI(TAG, "storage ready");
+    vTaskDelete(NULL);
+}
+
+void storage_init(void)
+{
+    xTaskCreate(storage_setup, "storage_init", 6144, NULL, 4, NULL);
 }
 
 bool storage_resolve(const char *vpath, char *out, size_t len)
