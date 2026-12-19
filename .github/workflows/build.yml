@@ -21,6 +21,12 @@ jobs:
           idf.py set-target esp32s3
           idf.py build
           ls -lh build/*.bin
+          SIZE=$(stat -c%s build/mediabox.bin)
+          echo "mediabox.bin = $SIZE bytes (slot 1245184, free $((1245184 - SIZE)))"
+          if [ "$SIZE" -gt 1245184 ]; then
+            echo "::error::mediabox.bin is larger than the mediabox partition - do NOT flash it at 0x650000"
+            exit 1
+          fi
 
       - name: Upload app.bin artifact
         uses: actions/upload-artifact@v4
