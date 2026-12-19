@@ -31,5 +31,6 @@ void app_main(void)
     storage_init();
     web_start();
     tft_start();
+    hw_start();      /* BOOT button: tap = screen on/off, hold 2.5 s = Boot Menu */
     pad_start();
 }
